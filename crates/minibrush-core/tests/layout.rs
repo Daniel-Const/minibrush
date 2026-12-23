@@ -1,86 +1,11 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::*;
 use minibrush_core::glam::{DMat2, DVec2, DVec3, EulerRot, Quat, Vec3, uvec2, vec2, vec3};
-use minibrush_core::{Layout, Model, PixelSizes, SourceTri, auto_unfold, lay_out, pixel_sizes};
-
-fn build(tris: Vec<SourceTri>) -> Model {
-    Model::build(tris, vec![])
-}
-
-fn scaled(mut tris: Vec<SourceTri>, scale: Vec3) -> Vec<SourceTri> {
-    for t in &mut tris {
-        t.pos = t.pos.map(|p| p * scale);
-    }
-    tris
-}
-
-fn snelly() -> Model {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/snelly.glb");
-    minibrush_io::open(&path).unwrap().model
-}
-
-fn models() -> Vec<(String, Model)> {
-    let mut out: Vec<(String, Model)> = vec![
-        ("cube".into(), build(cube())),
-        ("cylinder".into(), build(cylinder(8))),
-        ("ball".into(), build(ball(6, 8))),
-        ("open grid".into(), build(open_grid(4, 4))),
-        ("messy".into(), build(messy())),
-        ("Snelly".into(), snelly()),
-    ];
-    for scale in [0.001, 10_000.0] {
-        for (i, shape) in [cube(), cylinder(8), ball(6, 8)].into_iter().enumerate() {
-            let model = build(scaled(shape, Vec3::splat(scale)));
-            out.push((format!("shape {i} at {scale}"), model));
-        }
-    }
-    out
-}
-
-struct Case {
-    name: String,
-    m: Model,
-    l: Layout,
-}
-
-/// A model at its default pixel size and at both ends of the slider.
-fn laid_out(name: &str, m: &Model) -> Vec<Case> {
-    at_steps(name, m, |sizes| {
-        vec![0, sizes.default, sizes.texels.len() - 1]
-    })
-}
-
-fn at_every_step(name: &str, m: &Model) -> Vec<Case> {
-    at_steps(name, m, |sizes| (0..sizes.texels.len()).collect())
-}
-
-fn at_steps(name: &str, m: &Model, steps: impl Fn(&PixelSizes) -> Vec<usize>) -> Vec<Case> {
-    let (_, islands) = auto_unfold(m);
-    let sizes = pixel_sizes(m, &islands).unwrap();
-    let mut steps = steps(&sizes);
-    steps.dedup();
-    let texels = sizes.texels;
-    let case = |&step: &usize| Case {
-        name: format!("{name}, step {step} of {}", texels.len()),
-        m: m.clone(),
-        l: lay_out(m, &islands, texels[step]).unwrap(),
-    };
-    steps.iter().map(case).collect()
-}
-
-fn cases() -> Vec<Case> {
-    let models = models();
-    models.iter().flat_map(|(n, m)| laid_out(n, m)).collect()
-}
-
-fn real_tris(m: &Model) -> impl Iterator<Item = usize> {
-    (0..m.tris.len()).filter(|&t| !m.tris[t].degenerate)
-}
+use minibrush_core::{Layout, Model, SourceTri, auto_unfold, lay_out, pixel_sizes};
 
 /// The part of a triangle inside a pixel, as a polygon with no area if they
 /// only touch.
@@ -126,7 +51,7 @@ fn pieces_never_touch() {
     let mut models = models();
     models.push(("tiny pieces".into(), build(big_and_tiny(500, 1.0, 1.0))));
     let all = models.iter().flat_map(|(n, m)| at_every_step(n, m));
-    for Case { name, m, l } in all {
+    for Case { name, m, l, .. } in all {
         let mut owner = BTreeMap::new();
         for t in real_tris(&m) {
             for (pixel, _) in touched(&l, t) {
@@ -160,7 +85,7 @@ fn edges_stay_off_the_line() {
 
 #[test]
 fn every_face_gets_a_pixel() {
-    for Case { name, m, l } in cases() {
+    for Case { name, m, l, .. } in cases() {
         for t in real_tris(&m) {
             let [a, b, c] = l.uv[t];
             let (lo, hi) = (a.min(b).min(c).floor(), a.max(b).max(c).ceil());
@@ -237,7 +162,7 @@ fn squares(m: &Model, l: &Layout) -> [usize; 3] {
 #[test]
 fn straight_edges_follow_the_grid() {
     let mut on_grid = 0;
-    for Case { name, m, l } in cases() {
+    for Case { name, m, l, .. } in cases() {
         let counts = squares(&m, &l);
         if name.contains("Snelly") {
             // A corner stays off the grid where moving it would stretch a face
@@ -268,7 +193,7 @@ fn off_grid(m: &Model, l: &Layout, t: usize, way: DVec3) -> f64 {
 
 #[test]
 fn rows_follow_the_ends_of_a_tube() {
-    for Case { name, m, l } in laid_out("tube", &build(cylinder(8))) {
+    for Case { name, m, l, .. } in laid_out("tube", &build(cylinder(8))) {
         for up in [1.0, -1.0] {
             let rim = m.edges.iter().filter_map(|e| {
                 let is_end = |&&t: &&u32| m.tris[t as usize].normal.y * up > 0.5;
@@ -299,7 +224,7 @@ fn rows_are_level_on_the_sides_of_the_shell() {
         let [a, b, c] = m.tris[t].v.map(|v| m.positions[v as usize].as_dvec3());
         (b - a).cross(c - a).length() / 2.0
     };
-    for Case { name, m, l } in laid_out("Snelly", &m).into_iter().skip(1) {
+    for Case { name, m, l, .. } in laid_out("Snelly", &m).into_iter().skip(1) {
         for side in [1.0, -1.0] {
             let (mut level, mut all) = (0.0, 0.0);
             for t in real_tris(&m) {
@@ -334,7 +259,7 @@ fn slivers_do_not_stop_the_rest() {
         tris.push(tri(b, middle, below));
         let m = build(tris);
         slivers += !m.tris[2].degenerate as u32;
-        for Case { name, m, l } in laid_out("sliver", &m) {
+        for Case { name, m, l, .. } in laid_out("sliver", &m) {
             assert_eq!(squares(&m, &l), [1, 0, 0], "{name}, turn {i}");
         }
     }
@@ -383,7 +308,7 @@ fn small_pieces_go_inside_rings() {
 /// click colours both.
 #[test]
 fn a_pixel_shows_only_one_place() {
-    for Case { name, m, l } in cases() {
+    for Case { name, m, l, .. } in cases() {
         let mut places: BTreeMap<[i32; 2], Vec<DVec3>> = BTreeMap::new();
         for t in real_tris(&m) {
             let [a, b, c] = l.uv[t].map(|p| p.as_dvec2());
@@ -427,7 +352,7 @@ fn check_even(name: &str, m: &Model, l: &Layout) -> usize {
 
 #[test]
 fn pixels_are_even() {
-    for Case { name, m, l } in cases() {
+    for Case { name, m, l, .. } in cases() {
         check_even(&name, &m, &l);
     }
 }
@@ -469,7 +394,7 @@ fn thick_triangles_are_not_stretched() {
     }
     let mut seen = 0;
     for (name, m) in models {
-        for Case { name, m, l } in at_every_step(&name, &m) {
+        for Case { name, m, l, .. } in at_every_step(&name, &m) {
             for t in real_tris(&m) {
                 let [stretch, thickness] = stretch(&m, &l, t);
                 if thickness >= 4.0 {
@@ -485,7 +410,7 @@ fn thick_triangles_are_not_stretched() {
 #[test]
 fn uneven_object_scale_is_even() {
     let m = build(scaled(cube(), vec3(3.0, 1.0, 1.0)));
-    for Case { name, m, l } in laid_out("long cube", &m) {
+    for Case { name, m, l, .. } in laid_out("long cube", &m) {
         let checked = check_even(&name, &m, &l);
         assert!(checked == 6 || name.contains("step 0"), "{name}");
     }
@@ -601,7 +526,7 @@ fn same_input_same_result() {
 #[test]
 fn nothing_is_mirrored() {
     let mut seen = 0;
-    for Case { name, m, l } in cases() {
+    for Case { name, m, l, .. } in cases() {
         for t in real_tris(&m) {
             let [a, b, c] = l.uv[t].map(|p| p.as_dvec2());
             let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));

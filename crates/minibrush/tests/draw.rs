@@ -4,7 +4,10 @@ use std::f32::consts::TAU;
 
 use minibrush::{Camera, Gpu, GpuError, ModelView, Picture, render_to_rgba};
 use minibrush_core::glam::{Mat4, Quat, UVec2, Vec2, Vec3, uvec2, vec2, vec3};
-use minibrush_core::{Bvh, MeshCopy, Model, SourceTri, URect};
+use minibrush_core::{
+    Bvh, Layout, MeshCopy, Model, Seams, SourceTri, Texels, URect, auto_unfold, lay_out,
+    pixel_sizes,
+};
 use wgpu::TextureFormat;
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -369,6 +372,114 @@ fn what_is_drawn_is_what_a_click_hits() {
         }
     }
     assert!(checked > 1_000 && mixed < 10, "{checked} {mixed}");
+}
+
+/// Draws a model with a number in each pixel, and clicks on every spot of the
+/// picture to see if that finds the same pixel. Returns how many it found.
+fn check_clicks(m: &Model, l: &Layout, seams: &Seams, zoom: f32) -> u32 {
+    let mut gpu = gpu();
+    // One spot each, so that no two colours are mixed.
+    gpu.samples = 1;
+    let texels = Texels::build(m, seams, l);
+    let bvh = Bvh::build(m);
+    let entries: Vec<[u8; 4]> = (0..=255).map(|i| [i, 255 - i, 77, 255]).collect();
+    let canvas = uvec2(210, 140);
+    let size = canvas.as_vec2();
+    let mut camera = Camera::fit(m.bounds_with_copies());
+    camera.zoom(zoom);
+    let (mut found, mut rounded) = (0, 0);
+    for i in 0..4 {
+        camera.yaw = TAU * i as f32 / 4.0 + 0.1;
+        camera.pitch = (i as f32).sin();
+        // The low half of the number, then the high half.
+        let [low, high] = [0, 8].map(|shift| {
+            let px: Vec<u8> = (0..texels.tri.len())
+                .map(|px| (px >> shift) as u8)
+                .collect();
+            let mut view = ModelView::new(&gpu);
+            let picture = Picture {
+                model: m,
+                uv: &l.uv,
+                size: l.size,
+                px: &px,
+                entries: &entries,
+            };
+            view.set_model(&gpu, &picture).unwrap();
+            draw(&gpu, &view, canvas, BLACK, camera.matrix(size))
+        });
+        for y in 0..canvas.y {
+            for x in 0..canvas.x {
+                let [low, high] = [&low, &high].map(|image| image.at(x, y));
+                let seen = (low != BLACK).then(|| low[0] as u32 + 256 * high[0] as u32);
+                let click = |dx: f32, dy: f32| {
+                    let cursor = vec2(x as f32 + 0.5 + dx, y as f32 + 0.5 + dy);
+                    let (origin, dir) = camera.ray(cursor, size);
+                    let hit = bvh.cast(m, origin, dir)?;
+                    Some(texels.at(l, hit.tri, hit.bary))
+                };
+                if click(0.0, 0.0) == seen {
+                    found += seen.is_some() as u32;
+                    continue;
+                }
+                // Right between two pixels, rounding decides.
+                rounded += 1;
+                let near: Vec<_> = (0..16)
+                    .map(|i| {
+                        let way = Vec2::from_angle(TAU * i as f32 / 8.0 + 0.2);
+                        let way = way * if i < 8 { 0.02 } else { 0.004 };
+                        click(way.x, way.y)
+                    })
+                    .collect();
+                assert!(near.contains(&seen), "{x}, {y}: {seen:?}, not {near:?}");
+            }
+        }
+    }
+    assert!(rounded * 200 < found, "{rounded} of {found}");
+    found
+}
+
+#[test]
+fn a_click_finds_the_pixel_that_is_drawn() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/snelly.glb");
+    let m = minibrush_io::open(path.as_ref()).unwrap().model;
+    let (seams, islands) = auto_unfold(&m);
+    let sizes = pixel_sizes(&m, &islands).unwrap();
+    for step in [0, sizes.default, sizes.texels.len() - 1] {
+        let l = lay_out(&m, &islands, sizes.texels[step]).unwrap();
+        for zoom in [1.0, 6.0] {
+            assert!(check_clicks(&m, &l, &seams, zoom) > 5_000);
+        }
+    }
+}
+
+/// Slivers, corners right on the grid and coordinates outside the texture.
+#[test]
+fn a_click_finds_the_pixel_that_is_drawn_on_odd_triangles() {
+    let mut scene = Scene::default();
+    let corners = |y: f32| [vec3(0., y, 0.), vec3(6., y, 0.), vec3(3., y + 0.8, 0.)];
+    for (i, uv) in [
+        [vec2(1.0, 1.0), vec2(9.0, 1.0), vec2(5.0, 4.0)],
+        [vec2(1.0, 6.0), vec2(9.0, 6.0), vec2(5.0, 6.04)],
+        [vec2(9.0, 7.0), vec2(1.0, 7.0), vec2(5.0, 7.0)],
+        [vec2(3.9995, 0.0), vec2(4.0005, 9.0), vec2(4.0, 5.0)],
+        [vec2(0.3, 8.7), vec2(9.6, 0.2), vec2(5.1, 4.9)],
+        [vec2(-4.0, 2.5), vec2(15.0, 3.5), vec2(5.0, 14.0)],
+        [vec2(-4.0, -2.5), vec2(-3.0, -3.5), vec2(-5.0, -1.0)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        scene.tri(corners(i as f32), uv);
+    }
+    let m = scene.model();
+    let l = Layout {
+        size: uvec2(10, 9),
+        island: vec![0; m.tris.len()],
+        uv: scene.uv,
+        texel: 1.0,
+    };
+    let cut = vec![true; m.edges.len()];
+    assert!(check_clicks(&m, &l, &Seams { cut }, 0.0) > 5_000);
 }
 
 #[test]

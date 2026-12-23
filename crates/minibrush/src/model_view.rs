@@ -5,15 +5,13 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use minibrush_core::glam::{Mat4, UVec2, Vec2};
-use minibrush_core::{Model, URect};
+use minibrush_core::{Model, PixelArea, URect};
 
 use crate::gpu::{DEPTH_FORMAT, extent};
 use crate::{Gpu, GpuError};
 
 /// A palette can't have more, as a pixel is one byte.
 const MAX_ENTRIES: usize = 256;
-/// Corners this close to the side of a pixel, in pixels, count as being on it.
-const ON_SIDE: f32 = 1e-3;
 
 /// A painted model.
 pub struct Picture<'a> {
@@ -378,12 +376,8 @@ impl Pipelines {
 
 fn corners(p: &Picture, tri: usize) -> [Corner; 3] {
     let uv = p.uv[tri];
-    let last = p.size.as_vec2() - 1.0;
-    let min = uv[0].min(uv[1]).min(uv[2]) + ON_SIDE;
-    let max = uv[0].max(uv[1]).max(uv[2]) - ON_SIDE;
-    let min = min.floor().clamp(Vec2::ZERO, last);
-    let max = (max.ceil() - 1.0).clamp(min, last);
-    let area = [min.x, min.y, max.x, max.y].map(|side| side as u16);
+    let PixelArea { first, last } = PixelArea::new(uv, p.size);
+    let area = [first.x, first.y, last.x, last.y].map(|side| side as u16);
     [0, 1, 2].map(|k| Corner {
         position: p.model.positions[p.model.tris[tri].v[k] as usize].to_array(),
         uv: uv[k].to_array(),

@@ -1,10 +1,14 @@
-//! Small test meshes, about one unit across, wound counter-clockwise seen from outside.
+//! Small test meshes, about one unit across, wound counter-clockwise seen from
+//! outside, and ways to lay them out.
 #![allow(dead_code)] // each test file uses only some of these
 
 use std::f32::consts::{PI, TAU};
+use std::path::Path;
 
-use minibrush_core::SourceTri;
 use minibrush_core::glam::{Vec3, vec3};
+use minibrush_core::{
+    Layout, Model, PixelSizes, Seams, SourceTri, auto_unfold, lay_out, pixel_sizes,
+};
 
 pub fn tri(a: Vec3, b: Vec3, c: Vec3) -> SourceTri {
     SourceTri {
@@ -114,4 +118,80 @@ pub fn messy() -> Vec<SourceTri> {
         tri(x, o, -y),
         tri(o, x, -Vec3::Z),
     ]
+}
+
+pub fn build(tris: Vec<SourceTri>) -> Model {
+    Model::build(tris, vec![])
+}
+
+pub fn scaled(mut tris: Vec<SourceTri>, scale: Vec3) -> Vec<SourceTri> {
+    for t in &mut tris {
+        t.pos = t.pos.map(|p| p * scale);
+    }
+    tris
+}
+
+pub fn snelly() -> Model {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/snelly.glb");
+    minibrush_io::open(&path).unwrap().model
+}
+
+pub fn models() -> Vec<(String, Model)> {
+    let mut out: Vec<(String, Model)> = vec![
+        ("cube".into(), build(cube())),
+        ("cylinder".into(), build(cylinder(8))),
+        ("ball".into(), build(ball(6, 8))),
+        ("open grid".into(), build(open_grid(4, 4))),
+        ("messy".into(), build(messy())),
+        ("Snelly".into(), snelly()),
+    ];
+    for scale in [0.001, 10_000.0] {
+        for (i, shape) in [cube(), cylinder(8), ball(6, 8)].into_iter().enumerate() {
+            let model = build(scaled(shape, Vec3::splat(scale)));
+            out.push((format!("shape {i} at {scale}"), model));
+        }
+    }
+    out
+}
+
+pub struct Case {
+    pub name: String,
+    pub m: Model,
+    pub seams: Seams,
+    pub l: Layout,
+}
+
+/// A model at its default pixel size and at both ends of the slider.
+pub fn laid_out(name: &str, m: &Model) -> Vec<Case> {
+    at_steps(name, m, |sizes| {
+        vec![0, sizes.default, sizes.texels.len() - 1]
+    })
+}
+
+pub fn at_every_step(name: &str, m: &Model) -> Vec<Case> {
+    at_steps(name, m, |sizes| (0..sizes.texels.len()).collect())
+}
+
+pub fn at_steps(name: &str, m: &Model, steps: impl Fn(&PixelSizes) -> Vec<usize>) -> Vec<Case> {
+    let (seams, islands) = auto_unfold(m);
+    let sizes = pixel_sizes(m, &islands).unwrap();
+    let mut steps = steps(&sizes);
+    steps.dedup();
+    let texels = sizes.texels;
+    let case = |&step: &usize| Case {
+        name: format!("{name}, step {step} of {}", texels.len()),
+        m: m.clone(),
+        seams: seams.clone(),
+        l: lay_out(m, &islands, texels[step]).unwrap(),
+    };
+    steps.iter().map(case).collect()
+}
+
+pub fn cases() -> Vec<Case> {
+    let models = models();
+    models.iter().flat_map(|(n, m)| laid_out(n, m)).collect()
+}
+
+pub fn real_tris(m: &Model) -> impl Iterator<Item = usize> {
+    (0..m.tris.len()).filter(|&t| !m.tris[t].degenerate)
 }

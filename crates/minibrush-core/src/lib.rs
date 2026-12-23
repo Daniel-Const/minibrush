@@ -5,6 +5,7 @@ pub mod layout;
 pub mod model;
 mod pack;
 pub mod start;
+pub mod texels;
 pub mod unfold;
 
 pub use bvh::{Bvh, Hit};
@@ -12,6 +13,7 @@ pub use glam;
 pub use layout::{Layout, PixelSizes, TooDetailed, lay_out, pixel_sizes};
 pub use model::{Edge, Face, MeshCopy, Model, SourceTri, Tri};
 pub use start::{Image, Indexed, StartPaint, SurfacePaint};
+pub use texels::{PixelArea, Texels};
 pub use unfold::{Island, Seams, auto_unfold, unfold};
 
 /// A rectangle of whole pixels.

@@ -40,7 +40,8 @@ fn vertex(corner: Corner) -> Point {
 
 @fragment
 fn fragment(point: Point) -> @location(0) vec4f {
-    // On the very edge of a triangle, rounding can still end up next door.
+    // On the very edge of a triangle, rounding can still end up next door. A
+    // click finds its pixel the same way, in PixelArea::pixel.
     let area = vec4i(point.area);
     let pixel = clamp(vec2i(floor(point.uv)), area.xy, area.zw);
     let entry = textureLoad(pixels, pixel, 0).r;
