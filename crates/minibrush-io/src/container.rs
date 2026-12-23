@@ -19,7 +19,7 @@ pub(crate) struct Container {
     /// could not be found; that only matters if something reads from it.
     pub buffers: Vec<Vec<u8>>,
     /// One per entry of `images`: the bytes behind its `uri`, if it has one
-    /// and they could be read.
+    /// if we may follow it and they could be read.
     pub images: Vec<Option<Vec<u8>>>,
 }
 
@@ -59,7 +59,8 @@ pub(crate) fn parse(bytes: &[u8], folder: Option<&Path>) -> Result<Container, Op
     let mut images = Vec::new();
     for image in list(&json, "images") {
         images.push(match image.get("uri").and_then(Value::as_str) {
-            Some(uri) => uris.load(uri)?,
+            // A picture we won't or can't read doesn't stop the model.
+            Some(uri) => uris.load(uri).ok().flatten(),
             None => None,
         });
     }
@@ -156,7 +157,7 @@ impl Uris<'_> {
     }
 }
 
-fn strip_scheme<'a>(uri: &'a str, scheme: &str) -> Option<&'a str> {
+pub(crate) fn strip_scheme<'a>(uri: &'a str, scheme: &str) -> Option<&'a str> {
     let head = uri.get(..scheme.len())?;
     head.eq_ignore_ascii_case(scheme)
         .then(|| &uri[scheme.len()..])

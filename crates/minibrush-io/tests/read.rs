@@ -37,6 +37,7 @@ fn reads_a_quad() {
     assert_eq!(o.start.surfaces[0].colour, [255, 0, 0, 128]);
     assert!(o.start.surfaces[0].image.is_none());
     assert!(o.start.vertex_colours.is_none());
+    assert!(o.missing_images.is_empty());
     assert!(!o.made_by_us);
 }
 
@@ -450,7 +451,34 @@ fn a_bad_image_does_not_stop_the_model() {
     for image in [&b"not a picture"[..], &huge, &[0xFF, 0xD8, 0xFF, 0x00]] {
         let o = opened(&textured(image));
         assert!(o.start.surfaces[0].image.is_none());
+        assert_eq!(o.missing_images, ["image 0"]);
     }
+}
+
+#[test]
+fn missing_images_are_listed_once_in_file_order() {
+    let mut doc = quad_doc();
+    let base = |t: u32| json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": t}}});
+    // Image 2 is used first, twice, and image 0 is not a base colour.
+    doc["materials"] = json!([base(2), base(1), base(3)]);
+    doc["materials"][0]["normalTexture"] = json!({"index": 0});
+    doc["textures"] = json!([{"source": 0}, {"source": 1}, {"source": 2}, {"source": 2}]);
+    doc["images"] = json!([
+        {"uri": "normal.png"},
+        {"uri": "data:image/png;base64,AAAA", "name": "Painted skin"},
+        {"uri": "my%20skin.png", "name": "unused name"}
+    ]);
+    let primitive = doc["meshes"][0]["primitives"][0].clone();
+    doc["meshes"][0]["primitives"] = (0..3)
+        .map(|material| {
+            let mut p = primitive.clone();
+            p["material"] = material.into();
+            p
+        })
+        .collect();
+    let [a, b, c] = quad_chunks();
+    let o = opened(&glb(doc, &[&a, &b, &c]));
+    assert_eq!(o.missing_images, ["Painted skin", "my%20skin.png"]);
 }
 
 /// A folder of its own under the system's temporary one, removed on drop.
@@ -541,6 +569,7 @@ fn gltf_with_outside_files_opens() {
     fs::write(&path, loose("my%20mesh.bin", "gone.png").to_string()).unwrap();
     let o = open(&path).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(o.start.surfaces[0].image.is_none());
+    assert_eq!(o.missing_images, ["gone.png"]);
 
     fs::write(&path, loose("gone.bin", "gone.png").to_string()).unwrap();
     assert!(matches!(open(&path), Err(OpenError::Broken(_))));
@@ -568,11 +597,37 @@ fn files_outside_the_folder_are_refused() {
         "C:\\mesh.bin",
         absolute.to_str().unwrap(),
     ] {
-        for (buffer, image) in [(uri, "gone.png"), ("mesh.bin", uri)] {
-            fs::write(&path, loose(buffer, image).to_string()).unwrap();
-            assert!(matches!(open(&path), Err(OpenError::Broken(_))), "{uri}");
-        }
+        fs::write(&path, loose(uri, "gone.png").to_string()).unwrap();
+        assert!(matches!(open(&path), Err(OpenError::Broken(_))), "{uri}");
+
+        fs::write(&path, loose("mesh.bin", uri).to_string()).unwrap();
+        let o = open(&path).unwrap_or_else(|e| panic!("{uri}: {e:?}"));
+        assert!(o.start.surfaces[0].image.is_none(), "{uri}");
+        assert_eq!(o.missing_images, [uri]);
     }
+}
+
+#[test]
+fn a_picture_outside_the_folder_is_not_read() {
+    let folder = Folder::new("unread");
+    let model = folder.0.join("model");
+    fs::create_dir(&model).unwrap();
+    fs::create_dir(folder.0.join("textures")).unwrap();
+    let picture = png(
+        (1, 1),
+        png::ColorType::Rgb,
+        png::BitDepth::Eight,
+        None,
+        None,
+        &[1, 2, 3],
+    );
+    fs::write(folder.0.join("textures/x.png"), picture).unwrap();
+    fs::write(model.join("mesh.bin"), quad_chunks().concat()).unwrap();
+    let path = model.join("quad.gltf");
+    fs::write(&path, loose("mesh.bin", "../textures/x.png").to_string()).unwrap();
+    let o = open(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(o.start.surfaces[0].image.is_none());
+    assert_eq!(o.missing_images, ["../textures/x.png"]);
 }
 
 #[test]

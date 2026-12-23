@@ -23,6 +23,26 @@ pub(crate) fn required(value: &Value, key: &str) -> Result<usize, OpenError> {
     optional(value, key)?.ok_or_else(damaged)
 }
 
+/// `N` numbers, or `default` if absent.
+pub(crate) fn numbers<const N: usize>(
+    value: &Value,
+    key: &str,
+    default: [f64; N],
+) -> Result<[f64; N], OpenError> {
+    let Some(list) = value.get(key) else {
+        return Ok(default);
+    };
+    let list = list
+        .as_array()
+        .filter(|a| a.len() == N)
+        .ok_or_else(damaged)?;
+    let mut out = default;
+    for (out, v) in out.iter_mut().zip(list) {
+        *out = v.as_f64().ok_or_else(damaged)?;
+    }
+    Ok(out)
+}
+
 /// The bytes of a buffer view, and its stride if it gives one.
 pub(crate) fn view<'a>(
     json: &Value,

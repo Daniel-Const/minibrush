@@ -7,6 +7,7 @@ mod accessor;
 mod container;
 mod image;
 mod read;
+mod scene;
 
 use std::fmt;
 use std::fs::File;
@@ -22,6 +23,10 @@ pub struct Opened {
     pub start: StartPaint,
     /// What saving needs to write the file back.
     pub source: GltfSource,
+    /// Base colour pictures that were missing, unreadable or outside the
+    /// model's folder, in file order: each one's `uri`, or its name, or
+    /// `image N`.
+    pub missing_images: Vec<String>,
     /// Whether any picture in it was painted with minibrush.
     pub made_by_us: bool,
 }
