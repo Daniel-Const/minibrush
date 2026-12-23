@@ -3,11 +3,13 @@
 pub mod bvh;
 pub mod model;
 pub mod start;
+pub mod unfold;
 
 pub use bvh::{Bvh, Hit};
 pub use glam;
 pub use model::{Edge, Face, MeshCopy, Model, SourceTri, Tri};
 pub use start::{Image, Indexed, StartPaint, SurfacePaint};
+pub use unfold::{Island, Seams, auto_unfold, unfold};
 
 /// A rectangle of whole pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

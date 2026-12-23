@@ -7,5 +7,9 @@ rust-version.workspace = true
 [dependencies]
 glam.workspace = true
 
+[dev-dependencies]
+# Opens Snelly for the tests. The crate itself never reads files.
+minibrush-io = { path = "../minibrush-io" }
+
 [lints]
 workspace = true
