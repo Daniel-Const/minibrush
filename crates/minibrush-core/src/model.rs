@@ -30,6 +30,14 @@ pub struct MeshCopy {
     pub transform: Mat4,
 }
 
+impl MeshCopy {
+    /// Whether it is a mirror image. Triangles wind the other way in one, but
+    /// their fronts are still their fronts.
+    pub fn mirrored(&self) -> bool {
+        self.transform.as_dmat4().determinant() < 0.0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Model {
     /// Welded vertices.
@@ -41,7 +49,7 @@ pub struct Model {
     /// Indices into `edges`; edge `k` joins corners `k` and `k + 1`.
     pub tri_edges: Vec<[u32; 3]>,
     pub part_count: u32,
-    /// Lowest and highest corner of `positions`.
+    /// Lowest and highest corner of `positions`, so without the copies.
     pub bounds: (Vec3, Vec3),
     pub copies: Vec<MeshCopy>,
 }
@@ -101,6 +109,17 @@ impl Model {
         };
         model.number_parts();
         model
+    }
+
+    /// Like [`Model::bounds`], with every copy included.
+    pub fn bounds_with_copies(&self) -> (Vec3, Vec3) {
+        let copied = self.copies.iter().flat_map(|copy| {
+            let tris = self.tris.iter();
+            tris.filter(|t| copy.surfaces.contains(&t.surface))
+                .flat_map(|t| t.v)
+                .map(|v| copy.transform.transform_point3(self.positions[v as usize]))
+        });
+        bounds(self.positions.iter().copied().chain(copied))
     }
 
     /// Numbers the groups of faces joined by edges, in triangle order.
