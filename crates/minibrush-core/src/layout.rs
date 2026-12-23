@@ -12,9 +12,9 @@ use std::collections::HashMap;
 use std::f64::consts::SQRT_2;
 use std::fmt;
 
-use glam::{DVec2, UVec2, Vec2};
+use glam::{DMat2, DVec2, UVec2, Vec2};
 
-use crate::pack::{MAX_SIZE, Shape, pack};
+use crate::pack::{MAX_SIZE, NEAR, Shape, pack};
 use crate::unfold::{Box2, Links, area, height, level, longest_side, shared_area};
 use crate::{Island, Model};
 
@@ -22,8 +22,8 @@ use crate::{Island, Model};
 const SIZES: [u32; 5] = [16, 32, 64, 128, 256];
 /// The tangent of 5 degrees. Edges this close to the grid belong on it.
 const NEARLY: f64 = 0.0874886635;
-/// How much longer or shorter a side may get, as a share of its length, and of
-/// this many pixels if it is shorter.
+/// How much longer or shorter a side or a height may get, as a share of its
+/// length, and of this many pixels if it is shorter.
 const MAX_STRETCH: f64 = 0.2;
 const SHORT: f64 = 4.0;
 /// Nobody can see less than this, in pixels.
@@ -38,7 +38,8 @@ pub struct Layout {
     pub size: UVec2,
     /// For each of [`Model::tris`], in pixels from the top left. Seen as a
     /// picture, triangles are the same way round as on the model, so text
-    /// isn't mirrored.
+    /// isn't mirrored. Only those too thin to see, at less than 0.05 pixels,
+    /// can be flat or turned over, by up to 0.1 pixels.
     pub uv: Vec<[Vec2; 3]>,
     /// For each of [`Model::tris`], an index into the islands. 0 for
     /// degenerate ones, which borrow a spot there.
@@ -56,7 +57,7 @@ pub struct PixelSizes {
     pub default: usize,
 }
 
-/// Not even one pixel for each piece would fit.
+/// Not even one pixel for each piece would fit, with a gap around it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooDetailed;
 
@@ -122,18 +123,26 @@ pub fn pixel_sizes(m: &Model, islands: &[Island]) -> Result<PixelSizes, TooDetai
         });
     }
     let area: f64 = pieces.iter().map(|p| p.area).sum();
-    let longest = pieces.iter().map(|p| p.longest).fold(0.0, f64::max);
+    // Every piece is well within one pixel at this size.
+    let coarsest = 1.2 * pieces.iter().map(|p| p.longest).fold(0.0, f64::max);
     for size in SIZES.into_iter().filter(|&s| s >= 64) {
+        // With a gap around it, each takes up at least 2 x 2 pixels.
+        if pieces.len() > (size / 2 * (size / 2)) as usize {
+            continue;
+        }
         let fits = |texel: f64| {
             shapes(&pieces, texel as f32).is_some_and(|shapes| pack(&shapes, size).is_some())
         };
-        // From pixels that would have to fill the texture without a gap, to
-        // pixels as large as the largest piece.
-        let (mut too_fine, mut finest) = (area.sqrt() / size as f64, longest);
-        if !fits(finest) {
-            continue;
+        // Pixels that would have to fill the texture without a gap, and then
+        // larger ones until everything fits. Not the other way round, because
+        // rounding can make things fit at a finer size and not at a coarser.
+        let mut too_fine = area.sqrt() / size as f64;
+        let mut finest = (too_fine * SQRT_2).min(coarsest);
+        while finest < coarsest && !fits(finest) {
+            too_fine = finest;
+            finest = (finest * SQRT_2).min(coarsest);
         }
-        for _ in 0..12 {
+        for _ in 0..9 {
             let middle = (too_fine * finest).sqrt();
             if fits(middle) {
                 finest = middle;
@@ -254,9 +263,10 @@ impl Piece {
         let to = [0, 1].map(|axis| self.round(&mut from, texel, axis));
         let mut now = from.clone();
         for axis in 0..2 {
+            let Some(to) = &to[axis] else { continue };
             for (p, &line) in now.iter_mut().zip(&self.lines[axis].of) {
                 if line != NONE {
-                    p[axis] = to[axis][line as usize];
+                    p[axis] = to[line as usize];
                 }
             }
         }
@@ -273,12 +283,22 @@ impl Piece {
     }
 
     /// Chooses a whole pixel for each line across `axis`, after moving the
-    /// whole piece to where that changes the sizes of faces least.
-    fn round(&self, points: &mut [DVec2], texel: f64, axis: usize) -> Vec<f64> {
+    /// whole piece to where that changes the sizes of faces least. If it is
+    /// narrower than a pixel it goes into the middle of one instead, or it
+    /// would take up those on both sides of a line.
+    fn round(&self, points: &mut [DVec2], texel: f64, axis: usize) -> Option<Vec<f64>> {
         const TRIES: u32 = 8;
+        let Box2 { lo, hi } = Box2::around(points);
+        if hi[axis] - lo[axis] <= 1.0 - 2.0 * NEAR {
+            let shift = 0.5 - (lo[axis] + hi[axis]) / 2.0;
+            for p in points {
+                p[axis] += shift;
+            }
+            return None;
+        }
         let lines = &self.lines[axis];
         if lines.at.is_empty() {
-            return Vec::new();
+            return None;
         }
         let at = |p: u32, shift: f64| match lines.of[p as usize] {
             NONE => points[p as usize][axis] + shift,
@@ -307,7 +327,7 @@ impl Piece {
             p[axis] += shift;
         }
         let at = lines.at.iter();
-        at.map(|at| (at / texel + shift).round()).collect()
+        Some(at.map(|at| (at / texel + shift).round()).collect())
     }
 
     /// What has to go back to where it was, as points and axes: of those that
@@ -329,10 +349,15 @@ impl Piece {
         let mut undo = Vec::new();
         for c in &self.corners {
             let [old, new] = [from, now].map(|all| c.map(|p| all[p as usize]));
-            let stretched = (0..3).any(|k| {
+            let mut stretched = (0..3).any(|k| {
                 let [old, new] = [old, new].map(|t| t[k].distance(t[(k + 1) % 3]));
                 (new - old).abs() > MAX_STRETCH * old.max(SHORT)
             });
+            // The sides don't tell when it leans over or gets flatter.
+            let thick = height(old);
+            if thick > TINY {
+                stretched |= stretch(old, new) > MAX_STRETCH * (SHORT / thick).max(1.0);
+            }
             // The height of a single point is not a number.
             let thinner = height(old) / 2.0 - height(new);
             if stretched || thinner.is_nan() || thinner > TINY {
@@ -444,6 +469,19 @@ impl Lines {
             at: sums.into_iter().map(|(sum, weight)| sum / weight).collect(),
         }
     }
+}
+
+/// How much longer or shorter things on a triangle get, in the direction where
+/// that is most, as a share. Not a number if there is nothing on it.
+fn stretch(from: [DVec2; 3], to: [DVec2; 3]) -> f64 {
+    let sides = |[a, b, c]: [DVec2; 3]| DMat2::from_cols(b - a, c - a);
+    let change = sides(to) * sides(from).inverse();
+    // The squares of the most and the least that lengths are multiplied by.
+    let square = change.transpose() * change;
+    let middle = (square.x_axis.x + square.y_axis.y) / 2.0;
+    let spread = (middle * middle - square.determinant()).max(0.0).sqrt();
+    let [most, least] = [middle + spread, middle - spread].map(|x| x.max(0.0).sqrt());
+    (most - 1.0).max(1.0 - least)
 }
 
 /// The direction that the greatest length of these runs along or across.

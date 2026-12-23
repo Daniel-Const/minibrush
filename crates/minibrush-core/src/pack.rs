@@ -9,7 +9,7 @@ use crate::unfold::Box2;
 /// The longest side that a texture can have.
 pub(crate) const MAX_SIZE: usize = 256;
 /// Pixels count as touched from this close by, for rounding.
-const NEAR: f64 = 1e-3;
+pub(crate) const NEAR: f64 = 1e-3;
 
 /// A row of pixels, the leftmost in the lowest bit.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]

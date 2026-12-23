@@ -36,7 +36,7 @@ const FLAT: u32 = 1;
 const SMOOTH: u32 = 40;
 /// How strongly two grains must disagree to keep pieces apart. That goes from
 /// 0, where they are 22.5 degrees apart or have no clear direction, to 4. It is
-/// more than 0 so that noise never decides.
+/// more than 0 so that noise hardly ever decides.
 const CROSSED: f64 = 0.1;
 /// Triangles with a height below this share of their longest side face
 /// anywhere, for rounding. The folds beside them mean nothing.

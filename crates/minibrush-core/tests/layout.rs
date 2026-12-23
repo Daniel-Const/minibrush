@@ -50,10 +50,21 @@ struct Case {
 
 /// A model at its default pixel size and at both ends of the slider.
 fn laid_out(name: &str, m: &Model) -> Vec<Case> {
+    at_steps(name, m, |sizes| {
+        vec![0, sizes.default, sizes.texels.len() - 1]
+    })
+}
+
+fn at_every_step(name: &str, m: &Model) -> Vec<Case> {
+    at_steps(name, m, |sizes| (0..sizes.texels.len()).collect())
+}
+
+fn at_steps(name: &str, m: &Model, steps: impl Fn(&PixelSizes) -> Vec<usize>) -> Vec<Case> {
     let (_, islands) = auto_unfold(m);
-    let PixelSizes { texels, default } = pixel_sizes(m, &islands).unwrap();
-    let mut steps = vec![0, default, texels.len() - 1];
+    let sizes = pixel_sizes(m, &islands).unwrap();
+    let mut steps = steps(&sizes);
     steps.dedup();
+    let texels = sizes.texels;
     let case = |&step: &usize| Case {
         name: format!("{name}, step {step} of {}", texels.len()),
         m: m.clone(),
@@ -112,7 +123,10 @@ fn touched(l: &Layout, t: usize) -> Vec<([i32; 2], Vec<DVec2>)> {
 
 #[test]
 fn pieces_never_touch() {
-    for Case { name, m, l } in cases() {
+    let mut models = models();
+    models.push(("tiny pieces".into(), build(big_and_tiny(500, 1.0, 1.0))));
+    let all = models.iter().flat_map(|(n, m)| at_every_step(n, m));
+    for Case { name, m, l } in all {
         let mut owner = BTreeMap::new();
         for t in real_tris(&m) {
             for (pixel, _) in touched(&l, t) {
@@ -418,6 +432,56 @@ fn pixels_are_even() {
     }
 }
 
+/// How far the pixels on a triangle are from the size they should have, in the
+/// direction where that is most, as a share. With it, how thick the triangle
+/// is, in pixels.
+fn stretch(m: &Model, l: &Layout, t: usize) -> [f64; 2] {
+    let [a, b, c] = m.tris[t].v.map(|v| m.positions[v as usize].as_dvec3());
+    let (s, u) = ((b - a) / l.texel as f64, (c - a) / l.texel as f64);
+    let along = s.normalize();
+    let flat = DMat2::from_cols(
+        DVec2::new(s.length(), 0.0),
+        DVec2::new(u.dot(along), u.cross(along).length()),
+    );
+    let [p, q, r] = l.uv[t].map(|p| p.as_dvec2());
+    let to = DMat2::from_cols(q - p, r - p) * flat.inverse();
+    // The squares of the most and the least that any direction is stretched.
+    let square = to.transpose() * to;
+    let middle = (square.x_axis.x + square.y_axis.y) / 2.0;
+    let spread = (middle * middle - square.determinant()).max(0.0).sqrt();
+    let most = (middle + spread).sqrt() - 1.0;
+    let least = 1.0 - (middle - spread).max(0.0).sqrt();
+    let longest = s.length().max(u.length()).max(s.distance(u));
+    [most.max(least), flat.determinant() / longest]
+}
+
+/// Sides can keep their length while a triangle leans over or gets flatter.
+#[test]
+fn thick_triangles_are_not_stretched() {
+    let mut models = models();
+    for scale in [
+        vec3(0.3, 1.0, 2.0),
+        vec3(2.0, 0.4, 1.0),
+        vec3(1.0, 3.0, 0.5),
+    ] {
+        let m = build(scaled(ball(7, 9), scale));
+        models.push((format!("ball stretched by {scale}"), m));
+    }
+    let mut seen = 0;
+    for (name, m) in models {
+        for Case { name, m, l } in at_every_step(&name, &m) {
+            for t in real_tris(&m) {
+                let [stretch, thickness] = stretch(&m, &l, t);
+                if thickness >= 4.0 {
+                    seen += 1;
+                    assert!(stretch <= 0.25, "{name}: triangle {t}, {stretch}");
+                }
+            }
+        }
+    }
+    assert!(seen > 3000, "only {seen}");
+}
+
 #[test]
 fn uneven_object_scale_is_even() {
     let m = build(scaled(cube(), vec3(3.0, 1.0, 1.0)));
@@ -448,6 +512,56 @@ fn sliding_finer_never_shrinks() {
         for s in sides {
             assert_eq!(s.x, s.y, "{name}");
             assert!([16, 32, 64, 128, 256].contains(&s.x), "{name}: {s}");
+        }
+    }
+}
+
+/// A large square, and tiny loose triangles above it.
+fn big_and_tiny(count: u32, wide: f32, high: f32) -> Vec<SourceTri> {
+    let at = |x: f32, y: f32| vec3(x, y, 0.0);
+    let mut tris = quad(at(0., 0.), at(100., 0.), at(100., 100.), at(0., 100.)).to_vec();
+    for i in 0..count {
+        let a = vec3((i % 100) as f32 * wide, (i / 100) as f32 * high, 5.0) * 1.5;
+        tris.push(tri(a, a + Vec3::X * wide, a + Vec3::Y * high));
+    }
+    tris
+}
+
+/// At chunky sizes, each of them needs one pixel and no more.
+#[test]
+fn tiny_pieces_take_little_room() {
+    for (count, wide, high, side, finest) in [
+        (500, 1.0, 1.0, 64, 3.0),
+        (900, 1.0, 1.0, 64, 5.0),
+        (400, 0.3, 8.0, 64, 7.0),
+        (3000, 1.0, 1.0, 128, 5.0),
+        (7500, 0.3, 0.3, 256, 5.0),
+    ] {
+        let name = format!("{count} of {wide} x {high}");
+        let m = build(big_and_tiny(count, wide, high));
+        let (_, islands) = auto_unfold(&m);
+        assert_eq!(islands.len(), count as usize + 1);
+        let sizes = pixel_sizes(&m, &islands).expect(&name);
+        let texel = sizes.texels[sizes.default];
+        let l = lay_out(&m, &islands, texel).unwrap();
+        println!("{name}: {texel} on {}", l.size);
+        assert_eq!(l.size.x, side, "{name}");
+        assert!(texel <= finest, "{name}: {texel}");
+    }
+}
+
+/// With a gap around each, 128 x 128 pixels fit into 256 x 256.
+#[test]
+fn too_detailed_only_when_it_is() {
+    for (count, fits) in [(16_383, true), (16_384, false)] {
+        let m = build(big_and_tiny(count, 0.5, 0.5));
+        let (_, islands) = auto_unfold(&m);
+        let sizes = pixel_sizes(&m, &islands);
+        assert_eq!(sizes.is_ok(), fits, "{count}");
+        if let Ok(sizes) = sizes {
+            for texel in sizes.texels {
+                assert!(lay_out(&m, &islands, texel).is_some(), "{texel}");
+            }
         }
     }
 }
