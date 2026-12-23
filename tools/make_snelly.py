@@ -269,7 +269,7 @@ def flame():
 
 def pack():
     """The block between the tanks. Its front end is sunk into the shell."""
-    return symmetrical(*box(at(-1.06, 1.27), Vector((0.19, 0.17, 0.2))))
+    return symmetrical(*box(at(-1.08, 1.27), Vector((0.12, 0.22, 0.2))))
 
 
 def strap():
