@@ -88,7 +88,8 @@ pub fn open(path: &Path) -> Result<Opened, OpenError> {
     read::read(container::parse(&bytes, Some(folder))?)
 }
 
-/// Opens a `.glb` held in memory. Files it names are left out.
+/// Opens a `.glb` held in memory. It can't reach other files, so pictures
+/// kept outside are missing, and a buffer kept outside is an error.
 pub fn open_bytes(bytes: &[u8]) -> Result<Opened, OpenError> {
     if !bytes.starts_with(container::GLB_MAGIC) {
         return Err(OpenError::NotAModel);

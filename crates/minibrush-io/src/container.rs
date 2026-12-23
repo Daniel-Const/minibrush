@@ -15,8 +15,7 @@ const BIN_CHUNK: u32 = 0x004E_4942;
 
 pub(crate) struct Container {
     pub json: Value,
-    /// One per entry of `buffers`, cut to its `byteLength`. Empty if the data
-    /// could not be found; that only matters if something reads from it.
+    /// One per entry of `buffers`, cut to its `byteLength`.
     pub buffers: Vec<Vec<u8>>,
     /// One per entry of `images`: the bytes behind its `uri`, if it has one
     /// if we may follow it and they could be read.
@@ -47,14 +46,16 @@ pub(crate) fn parse(bytes: &[u8], folder: Option<&Path>) -> Result<Container, Op
             Some(uri) => uris.load(uri.as_str().ok_or_else(damaged)?)?,
             None if i == 0 => bin.take().map(<[u8]>::to_vec),
             None => None,
-        }
-        .unwrap_or_default();
+        };
         let length = buffer["byteLength"].as_u64().ok_or_else(damaged)?;
-        match usize::try_from(length) {
-            Ok(length) if length <= data.len() => data.truncate(length),
-            _ => data.clear(),
+        // Saving writes every buffer back, so each must be whole, whether or
+        // not we read from it.
+        let length = usize::try_from(length).ok();
+        match (&mut data, length) {
+            (Some(data), Some(length)) if length <= data.len() => data.truncate(length),
+            _ => return Err(broken("Part of this model's data is missing.")),
         }
-        buffers.push(data);
+        buffers.extend(data);
     }
     let mut images = Vec::new();
     for image in list(&json, "images") {
@@ -166,13 +167,12 @@ pub(crate) fn strip_scheme<'a>(uri: &'a str, scheme: &str) -> Option<&'a str> {
 /// The path a relative `uri` names, which never leaves the folder.
 fn relative_path(uri: &str) -> Result<PathBuf, OpenError> {
     let refused = || broken("This model points to a file outside its own folder.");
-    // A colon before the first slash makes it a scheme or a drive letter.
+    // A colon before the first slash makes it a scheme.
     if uri.split('/').next().is_some_and(|s| s.contains(':')) {
         return Err(refused());
     }
     let decoded = String::from_utf8(percent_decode(uri)).map_err(|_| damaged())?;
-    let drive = decoded.as_bytes().get(1) == Some(&b':');
-    if decoded.starts_with(['/', '\\']) || decoded.contains('\0') || drive {
+    if decoded.starts_with(['/', '\\']) || decoded.contains('\0') {
         return Err(refused());
     }
     let mut parts = Vec::new();
@@ -183,6 +183,8 @@ fn relative_path(uri: &str) -> Result<PathBuf, OpenError> {
             ".." => {
                 parts.pop().ok_or_else(refused)?;
             }
+            // On Windows a drive letter in any part starts the path afresh.
+            _ if part.contains(':') => return Err(refused()),
             _ => parts.push(part),
         }
     }

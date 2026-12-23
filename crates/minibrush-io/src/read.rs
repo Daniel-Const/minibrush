@@ -374,6 +374,11 @@ fn srgb([r, g, b, a]: [f64; 4]) -> [u8; 4] {
     [r, g, b, byte(a)]
 }
 
+/// Zero in place of anything that isn't a number.
+fn finite(uv: Vec2) -> Vec2 {
+    Vec2::from_array(uv.to_array().map(|c| if c.is_finite() { c } else { 0.0 }))
+}
+
 /// What a material says about the base colour.
 struct Material {
     colour: [u8; 4],
@@ -387,10 +392,15 @@ struct Material {
 
 impl Material {
     fn place(&self, [u, v]: [f64; 2]) -> Vec2 {
+        // Cleaned first, or a turn would spread a bad number to both parts.
+        let [u, v] = [u, v].map(|c| if c.is_finite() { c } else { 0.0 });
         let p = dvec2(u, v) * dvec2(self.scale[0], self.scale[1]);
         let (sin, cos) = self.rotation.sin_cos();
-        let turned = dvec2(cos * p.x - sin * p.y, sin * p.x + cos * p.y);
-        (turned + dvec2(self.offset[0], self.offset[1])).as_vec2()
+        // Counter-clockwise on the picture, where v runs downwards. The GLSL
+        // in the extension's README has the signs the other way; its text, its
+        // examples and other viewers agree with this.
+        let turned = dvec2(cos * p.x + sin * p.y, cos * p.y - sin * p.x);
+        finite((turned + dvec2(self.offset[0], self.offset[1])).as_vec2())
     }
 }
 

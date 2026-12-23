@@ -299,9 +299,60 @@ fn texture_transform_moves_uvs() {
             }}
         }}});
     }));
-    // (1, 0) scales to (2, 0), turns to (0, 2), then moves.
+    // (1, 0) scales to (2, 0), turns counter-clockwise to (0, -2), then moves.
     let uv = o.start.uv.unwrap()[0][2];
-    assert!(uv.abs_diff_eq(vec2(0.5, 2.25), 1e-5), "{uv}");
+    assert!(uv.abs_diff_eq(vec2(0.5, -1.75), 1e-5), "{uv}");
+}
+
+/// The first example in the extension's README.
+#[test]
+fn a_turned_texture_lands_in_the_lower_left_quadrant() {
+    let o = opened(&quad_with(|d| {
+        d["materials"][0] = json!({"pbrMetallicRoughness": {"baseColorTexture": {
+            "index": 0,
+            "extensions": {"KHR_texture_transform": {
+                "offset": [0, 1], "rotation": std::f32::consts::FRAC_PI_2, "scale": [0.5, 0.5]
+            }}
+        }}});
+    }));
+    for uv in o.start.uv.unwrap().into_iter().flatten() {
+        assert!((-1e-5..=0.50001).contains(&uv.x), "{uv}");
+        assert!((0.49999..=1.00001).contains(&uv.y), "{uv}");
+    }
+}
+
+#[test]
+fn uvs_are_always_finite() {
+    let uvs = [
+        f32::NAN,
+        1.,
+        1.,
+        f32::INFINITY,
+        1.,
+        f32::NEG_INFINITY,
+        0.,
+        0.,
+    ];
+    let [positions, _, indices] = quad_chunks();
+    let o = opened(&glb(quad_doc(), &[&positions, &f32s(&uvs), &indices]));
+    let uv = o.start.uv.unwrap();
+    assert_eq!(uv[0], [vec2(0., 1.), vec2(1., 0.), vec2(1., 0.)]);
+
+    // A transform too large for the numbers we keep.
+    let o = opened(&quad_with(|d| {
+        d["materials"][0] = json!({"pbrMetallicRoughness": {"baseColorTexture": {
+            "index": 0,
+            "extensions": {"KHR_texture_transform": {"scale": [1e300, 1e300]}}
+        }}});
+    }));
+    assert!(
+        o.start
+            .uv
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .all(|uv| uv.is_finite())
+    );
 }
 
 /// The quad textured with `image`, held in the binary chunk.
@@ -595,10 +646,20 @@ fn files_outside_the_folder_are_refused() {
         "file:///etc/passwd",
         "http://example.com/mesh.bin",
         "C:\\mesh.bin",
+        "art/C:/mesh.bin",
+        "./C:/mesh.bin",
+        "art/C%3A/mesh.bin",
         absolute.to_str().unwrap(),
     ] {
         fs::write(&path, loose(uri, "gone.png").to_string()).unwrap();
-        assert!(matches!(open(&path), Err(OpenError::Broken(_))), "{uri}");
+        match open(&path) {
+            Err(e) => assert_eq!(
+                e.to_string(),
+                "This model points to a file outside its own folder.",
+                "{uri}"
+            ),
+            Ok(_) => panic!("{uri} opened"),
+        }
 
         fs::write(&path, loose("mesh.bin", uri).to_string()).unwrap();
         let o = open(&path).unwrap_or_else(|e| panic!("{uri}: {e:?}"));
@@ -628,6 +689,44 @@ fn a_picture_outside_the_folder_is_not_read() {
     let o = open(&path).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(o.start.surfaces[0].image.is_none());
     assert_eq!(o.missing_images, ["../textures/x.png"]);
+}
+
+/// Saving writes every buffer back, so none may be lost on the way in.
+#[test]
+fn every_buffer_must_be_whole() {
+    let folder = Folder::new("buffers");
+    fs::write(folder.0.join("mesh.bin"), quad_chunks().concat()).unwrap();
+    fs::write(folder.0.join("art.png"), b"").unwrap();
+    let mut doc = loose("mesh.bin", "art.png");
+    doc["buffers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"uri": "anim.bin", "byteLength": 16}));
+    doc["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"buffer": 1, "byteOffset": 0, "byteLength": 16}));
+    doc["accessors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"bufferView": 3, "componentType": 5126, "count": 1, "type": "VEC4"}));
+    doc["animations"] = json!([{
+        "samplers": [{"input": 3, "output": 3}],
+        "channels": [{"sampler": 0, "target": {"node": 0, "path": "rotation"}}]
+    }]);
+    let path = folder.0.join("quad.gltf");
+    fs::write(&path, doc.to_string()).unwrap();
+
+    let missing = |when: &str| match open(&path) {
+        Err(OpenError::Broken(why)) => assert_eq!(why, "Part of this model's data is missing."),
+        Err(e) => panic!("{when}: {e:?}"),
+        Ok(_) => panic!("{when}: opened"),
+    };
+    missing("no file");
+    fs::write(folder.0.join("anim.bin"), [0; 15]).unwrap();
+    missing("short file");
+    fs::write(folder.0.join("anim.bin"), [0; 16]).unwrap();
+    assert!(open(&path).is_ok());
 }
 
 #[test]

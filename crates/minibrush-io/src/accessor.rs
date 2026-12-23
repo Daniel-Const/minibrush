@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use crate::{OpenError, broken, damaged};
+use crate::{OpenError, damaged};
 
 /// An index or size: absent, or a whole number that fits.
 pub(crate) fn optional(value: &Value, key: &str) -> Result<Option<usize>, OpenError> {
@@ -51,9 +51,6 @@ pub(crate) fn view<'a>(
 ) -> Result<(&'a [u8], Option<usize>), OpenError> {
     let view = &json["bufferViews"][index];
     let buffer = buffers.get(required(view, "buffer")?).ok_or_else(damaged)?;
-    if buffer.is_empty() {
-        return Err(broken("Part of this model's data is missing."));
-    }
     let start = optional(view, "byteOffset")?.unwrap_or(0);
     let end = start
         .checked_add(required(view, "byteLength")?)

@@ -11,7 +11,7 @@ pub struct StartPaint {
     /// Indexed by [`crate::Tri::surface`].
     pub surfaces: Vec<SurfacePaint>,
     /// 0 to 1 across the picture, y down, and outside that where a texture
-    /// repeats. `None` if any surface lacks UVs.
+    /// repeats. Always finite. `None` if any surface lacks UVs.
     pub uv: Option<Vec<[Vec2; 3]>>,
     /// sRGB, with linear alpha.
     pub vertex_colours: Option<Vec<[[u8; 4]; 3]>>,
