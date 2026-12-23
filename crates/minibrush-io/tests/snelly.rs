@@ -142,6 +142,43 @@ fn every_part_is_closed_and_faces_out() {
     }
 }
 
+/// Whether the line from `a` to `b` goes through a triangle.
+fn pierces([a, b]: [Vec3; 2], [p, q, r]: [Vec3; 3]) -> bool {
+    let volume = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| (b - a).cross(c - a).dot(d - a);
+    let round = [(p, q), (q, r), (r, p)].map(|(s, t)| volume(a, b, s, t));
+    volume(p, q, r, a) * volume(p, q, r, b) < 0.0
+        && (round.iter().all(|&v| v > 0.0) || round.iter().all(|&v| v < 0.0))
+}
+
+#[test]
+fn the_jetpack_is_held_to_the_shell() {
+    let model = snelly();
+    let (json, _) = contents();
+    let meshes = names(&json["meshes"]);
+    // Each mesh has one material, so it makes one surface.
+    let tris = |name: &str| -> Vec<[Vec3; 3]> {
+        let surface = meshes.iter().position(|m| *m == name).unwrap() as u32;
+        let tris = model.tris.iter().filter(|t| t.surface == surface);
+        tris.map(|t| t.v.map(|v| model.positions[v as usize]))
+            .collect()
+    };
+    let goes_into = |one: &[[Vec3; 3]], other: &[[Vec3; 3]]| {
+        one.iter()
+            .flat_map(|&[a, b, c]| [[a, b], [b, c], [c, a]])
+            .any(|edge| other.iter().any(|&t| pierces(edge, t)))
+    };
+    let mut apart = Vec::new();
+    for holder in ["Pack", "Strap"] {
+        for held in ["Shell", "Tank.L", "Tank.R"] {
+            let (one, other) = (tris(holder), tris(held));
+            if !goes_into(&one, &other) && !goes_into(&other, &one) {
+                apart.push((holder, held));
+            }
+        }
+    }
+    assert!(apart.is_empty(), "not touching: {apart:?}");
+}
+
 #[test]
 fn it_has_a_rig_and_a_looping_bob() {
     let (json, bin) = contents();

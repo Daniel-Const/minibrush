@@ -152,46 +152,62 @@ def body():
     return symmetrical(*tube(rings))
 
 
-def shell():
-    """A coil of eight flat sides a turn, stepping down from the middle.
+COIL_END = 18  # eighths of a turn
+COIL_LAST_TURN = COIL_END - 8
+
+
+def coil():
+    """The edges running along the +X side of the shell, a point every eighth.
 
     `top` runs along the raised edge of the coil from the middle outwards, and
     `foot` along the bottom of the step beside it, where the next turn starts.
-    On the last turn the coil bends over to the `rim` instead.
+    On the last turn the coil bends over to the `rim` instead, and its points
+    start at COIL_LAST_TURN.
     """
-    last = 18
-    start = last - 8  # where the last turn begins
-    turn = [math.radians(-67.5 + 45 * (last - i)) for i in range(last + 1)]
+    last, start = COIL_END, COIL_LAST_TURN
     out = [(last - i) / 8 for i in range(last + 1)]  # turns from the outer end
 
-    verts = []
-
-    def add(radius, i, side):
-        verts.append(
-            at(
-                SHELL_CENTRE[0] + radius * math.cos(turn[i]),
-                SHELL_CENTRE[1] + radius * math.sin(turn[i]),
-                side,
-            )
+    def point(radius, i, side):
+        turn = math.radians(-67.5 + 45 * (last - i))
+        return at(
+            SHELL_CENTRE[0] + radius * math.cos(turn),
+            SHELL_CENTRE[1] + radius * math.sin(turn),
+            side,
         )
-        verts.append(Vector((-verts[-1].x, verts[-1].y, verts[-1].z)))
-        return len(verts) - 2
 
     top_radius = [0.76 - 0.255 * o for o in out]
     top_side = [0.37 + 0.1 * min(o, out[8]) for o in out]
     rim_radius = [0.94 - 0.17 * o for o in out]
     rim_side = 0.22
     step = 0.1
-
-    top = [add(top_radius[i], i, top_side[i]) for i in range(last + 1)]
-    rim = {i: add(rim_radius[i], i, rim_side) for i in range(start, last + 1)}
     # The step leans out more and more, until its foot lies on the slope from
     # the top to the rim.
     slope = (rim_radius[start] - top_radius[start]) / (top_side[start] - rim_side)
     lean = [step * (0.3 + (slope - 0.3) * i / start) for i in range(start + 1)]
-    foot = [
-        add(top_radius[i] + lean[i], i, top_side[i] - step) for i in range(start + 1)
-    ]
+
+    top = {i: point(top_radius[i], i, top_side[i]) for i in range(last + 1)}
+    rim = {i: point(rim_radius[i], i, rim_side) for i in range(start, last + 1)}
+    foot = {
+        i: point(top_radius[i] + lean[i], i, top_side[i] - step)
+        for i in range(start + 1)
+    }
+    return top, rim, foot
+
+
+def shell():
+    """A coil of eight flat sides a turn, stepping down from the middle."""
+    last, start = COIL_END, COIL_LAST_TURN
+    verts = []
+
+    def add(points):
+        """Adds points and their mirror images, which come right after them."""
+        index = {}
+        for i, v in points.items():
+            index[i] = len(verts)
+            verts.extend([v, Vector((-v.x, v.y, v.z))])
+        return index
+
+    top, rim, foot = map(add, coil())
 
     faces = [
         # The flat middle.
@@ -227,18 +243,20 @@ def eye():
     return box(at(1.26, 1.84, EYE_SIDE), Vector((0.18, 0.18, 0.18)))
 
 
-def tank():
-    return tube(
-        loft(
-            [
-                (TANK_FORWARD, 0.88, TANK_SIDE, 0.14, 0.14),
-                (TANK_FORWARD, 1.04, TANK_SIDE, 0.21, 0.21),
-                (TANK_FORWARD, 1.58, TANK_SIDE, 0.21, 0.21),
-                (TANK_FORWARD, 1.84, TANK_SIDE, 0.08, 0.08),
-            ],
-            6,
-        )
+def tank_rings():
+    return loft(
+        [
+            (TANK_FORWARD, 0.88, TANK_SIDE, 0.14, 0.14),
+            (TANK_FORWARD, 1.04, TANK_SIDE, 0.21, 0.21),
+            (TANK_FORWARD, 1.58, TANK_SIDE, 0.21, 0.21),
+            (TANK_FORWARD, 1.84, TANK_SIDE, 0.08, 0.08),
+        ],
+        6,
     )
+
+
+def tank():
+    return tube(tank_rings())
 
 
 def flame():
@@ -250,37 +268,62 @@ def flame():
 
 
 def pack():
-    """The block between the tanks that rests on the shell."""
-    return symmetrical(*box(at(-1.13, 1.27), Vector((0.12, 0.17, 0.2))))
+    """The block between the tanks. Its front end is sunk into the shell."""
+    return symmetrical(*box(at(-1.06, 1.27), Vector((0.19, 0.17, 0.2))))
 
 
 def strap():
-    """A belt pulled tight around the tanks and the shell.
+    """A thin belt around the tanks and over the shell.
 
-    It lies in one tilted plane. `path` goes round half of it as
-    (distance along the plane, side).
+    It bends only at the lines in `creases`, so it lies along the faces between
+    them, apart from the gap it crosses from the tanks to the shell. Its two
+    sides are where a pair of tilted planes cut those lines. It is sunk in a
+    little, so that it always touches.
     """
-    tilt = math.radians(15)
-    along = Vector((0, -math.cos(tilt), math.sin(tilt)))
+    tilt = math.radians(18.5)
     across = Vector((0, math.sin(tilt), math.cos(tilt)))
-    centre = at(TANK_FORWARD, 1.24)
-    thick, half_width = 0.075, 0.08
-    path = [(-0.22, 0.35), (0, 0.48), (1.55, 0.44), (1.775, 0.23)]
-    path += [(s, -x) for s, x in reversed(path)]
+    middle = across.dot(at(TANK_FORWARD, 1.255))
+    half_width, sunk, raised = 0.04, 0.04, 0.03
+
+    # Round the +X half, from the back of the tank to the front of the shell.
+    top, rim, _ = coil()
+    _, low, high, _ = tank_rings()
+    creases = [
+        (low[0], high[0]),
+        (low[1], high[1]),
+        # Across the middle of the slope at the back of the shell.
+        ((top[13] + rim[13]) / 2, (top[14] + rim[14]) / 2),
+        (top[13], top[14]),
+        (top[14], top[15]),
+        (top[15], rim[15]),
+        (rim[15], rim[16]),
+    ]
+
+    def cut(crease, offset):
+        a, b = (across.dot(v) - middle - offset for v in crease)
+        return crease[0].lerp(crease[1], a / (a - b))
+
+    path = [(cut(c, -half_width), cut(c, half_width)) for c in creases]
+    path += [
+        tuple(Vector((-v.x, v.y, v.z)) for v in pair) for pair in reversed(path)
+    ]
+
+    def normal(pair, following):
+        """The way out of the flat stretch between two bends."""
+        (a, b), (c, d) = pair, following
+        return (d - a).cross(c - b).normalized()
 
     rings = []
-    for i, here in enumerate(path):
-        here = Vector(here)
-        before = (here - Vector(path[i - 1])).normalized()
-        after = (Vector(path[(i + 1) % len(path)]) - here).normalized()
-        # Away from the shell, as far as keeps both neighbours the same thickness.
-        outwards = Vector((-before.y - after.y, before.x + after.x)).normalized()
-        outwards *= thick / outwards.dot(Vector((-before.y, before.x)))
-        inner, outer = (
-            centre + along * p.x + Vector((p.y, 0, 0)) for p in (here, here + outwards)
-        )
-        up = across * half_width
-        rings.append([inner - up, outer - up, outer + up, inner + up])
+    for i, (lower, upper) in enumerate(path):
+        before = normal(path[i - 1], path[i])
+        after = normal(path[i], path[(i + 1) % len(path)])
+        # Along the tilted planes, which keeps both sides of the belt flat, and
+        # as far as gives the stretches before and after their thickness.
+        out = before + after
+        out -= across * across.dot(out)
+        out *= 2 / out.dot(before + after)
+        inner, outer = -sunk * out, raised * out
+        rings.append([lower + inner, lower + outer, upper + outer, upper + inner])
 
     n = len(rings)
     verts = [v for ring in rings for v in ring]
