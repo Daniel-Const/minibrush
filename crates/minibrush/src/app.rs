@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use minibrush_core::SurfacePaint;
 use minibrush_core::glam::{UVec2, Vec2, uvec2, vec2};
@@ -25,6 +26,9 @@ const BLANK: [u8; 4] = [0xc8, 0xc8, 0xd0, 255];
 const CLEAR: [u8; 4] = [0, 0, 0, 0];
 /// How far a touchpad scrolls for one step of zoom, in pixels at a scale of 1.
 const SCROLL_STEP: f32 = 50.0;
+
+/// How long after the last drawing to draw once more.
+const LAST_LOOK: Duration = Duration::from_secs(1);
 
 /// Something for the app to do.
 #[derive(Debug)]
@@ -92,6 +96,8 @@ pub struct App {
     limits: wgpu::Limits,
     /// Whether the window shows something older than this.
     stale: bool,
+    /// When to draw once more, though nothing has changed.
+    last_look: Option<Instant>,
     /// The number of the last open that was asked for.
     last_open: u64,
     /// Whether the file window is showing.
@@ -99,7 +105,10 @@ pub struct App {
     /// Opened once there is a window.
     first: Option<PathBuf>,
     tell: Tell,
+    /// It can go at any time, and is made again from the model and camera
+    /// here. So nothing may be only on the graphics card.
     screen: Option<Screen>,
+    restarts: Restarts,
     /// Why the app can't go on.
     stopped: Option<String>,
 }
@@ -109,7 +118,6 @@ pub struct App {
 pub fn run(first: Option<PathBuf>) -> Result<(), String> {
     let no_window = |_| "minibrush couldn't open a window.".to_owned();
     let events = EventLoop::with_user_event().build().map_err(no_window)?;
-    events.set_control_flow(ControlFlow::Wait);
     let proxy = Mutex::new(events.create_proxy());
     let mut app = App::new(Arc::new(move |news| {
         // It only fails once the app is closing.
@@ -133,11 +141,13 @@ impl App {
             size: UVec2::ZERO,
             limits,
             stale: true,
+            last_look: None,
             last_open: 0,
             choosing: false,
             first: None,
             tell,
             screen: None,
+            restarts: Restarts::default(),
             stopped: None,
         }
     }
@@ -170,15 +180,48 @@ impl App {
             News::Opened(number, _) if number != self.last_open => {}
             News::Opened(_, Err(why)) => self.message = Some(why),
             News::Opened(_, Ok(model)) => {
-                self.message = None;
-                self.camera = Camera::fit(model.file.model.bounds_with_copies());
-                self.model = model;
-                if let Some(screen) = &mut self.screen {
-                    screen.show(&self.model);
-                }
-                self.stale = true;
+                let shown = self.show(&model);
+                self.opened(model, shown);
             }
         }
+    }
+
+    /// Tries to show a model. If it fails, the old one is still there.
+    fn show(&mut self, model: &OpenModel) -> Result<(), GpuError> {
+        if self.screen.is_none() {
+            // The first screen will show it.
+            return Ok(());
+        }
+        // The card may have been lost before, and this is the first to notice.
+        // So a new screen gets to try too, before the model gets the blame.
+        for _ in 0..2 {
+            let Some(screen) = &mut self.screen else {
+                break;
+            };
+            match screen.show(model) {
+                Err(GpuError::Lost) => self.restart(GpuError::Lost),
+                shown => return shown,
+            }
+        }
+        Err(GpuError::Lost)
+    }
+
+    /// Goes over to a model that was opened, if it could be shown.
+    fn opened(&mut self, model: Box<OpenModel>, shown: Result<(), GpuError>) {
+        self.message = match shown {
+            Ok(()) => {
+                self.camera = Camera::fit(model.file.model.bounds_with_copies());
+                self.model = model;
+                self.stale = true;
+                None
+            }
+            Err(GpuError::NoMemory) => Some(
+                "There isn't enough graphics memory to show this model. \
+                 Closing other programs may help."
+                    .to_owned(),
+            ),
+            Err(_) => Some("The graphics driver couldn't show this model.".to_owned()),
+        };
     }
 
     /// Everything from the window that changes the app. `scale` is how many
@@ -273,41 +316,66 @@ impl App {
     }
 
     /// Gets ready to draw in a window that nothing else draws in.
-    fn start_drawing(&mut self, window: Arc<Window>) {
+    fn start_drawing(&mut self, window: Arc<Window>) -> Result<(), GpuError> {
         let size = window.inner_size();
         self.size = uvec2(size.width, size.height);
-        match Screen::new(window) {
-            Ok(mut screen) => {
-                self.limits = screen.gpu.device.limits();
-                screen.show(&self.model);
-                self.screen = Some(screen);
-                self.stale = true;
+        let mut screen = Screen::new(window)?;
+        screen.show(&self.model)?;
+        self.limits = screen.gpu.device.limits();
+        self.screen = Some(screen);
+        self.stale = true;
+        Ok(())
+    }
+
+    /// Makes a new screen for the same window, after the graphics card or its
+    /// driver stopped. It shows the same as the old one.
+    fn restart(&mut self, mut why: GpuError) {
+        let Some(screen) = self.screen.take() else {
+            return;
+        };
+        let window = screen.window.clone();
+        // A window can only have one of these at a time.
+        drop(screen);
+        while let Some(pause) = self.restarts.next(Instant::now()) {
+            // Nothing can be drawn anyway, and the driver may need the time.
+            thread::sleep(pause);
+            match self.start_drawing(window.clone()) {
+                Ok(()) => return,
+                Err(again) => why = again,
             }
-            Err(why) => self.stopped = Some(why.to_string()),
         }
+        self.give_up(&why);
+    }
+
+    /// Ends the app because nothing can be drawn any more. Everything else
+    /// still works here, so this is the place to offer to save first.
+    fn give_up(&mut self, why: &dyn std::fmt::Display) {
+        self.stopped = Some(why.to_string());
+    }
+
+    /// Whether to draw once more, a while after the last drawing. A picture can
+    /// get lost on its way to the window, or the card right after it, and only
+    /// another drawing notices.
+    fn last_look_due(&mut self, now: Instant) -> bool {
+        self.last_look.take_if(|at| *at <= now).is_some()
     }
 
     fn draw(&mut self) {
-        // One new start can bring a lost graphics card back.
-        for _ in 0..2 {
-            let Some(screen) = &mut self.screen else {
-                return;
-            };
+        while let Some(screen) = &mut self.screen {
             match screen.draw(self.size, &self.camera) {
-                Frame::Shown | Frame::Skipped => return,
-                Frame::Late => {
+                Ok(Frame::Shown) => {
+                    self.last_look = Some(Instant::now() + LAST_LOOK);
+                    return;
+                }
+                Ok(Frame::Skipped) => return,
+                Ok(Frame::Late) => {
                     self.stale = true;
                     return;
                 }
-                Frame::Lost => {
-                    let window = screen.window.clone();
-                    // A window can only have one of these at a time.
-                    self.screen = None;
-                    self.start_drawing(window);
-                }
+                // In the end there is a screen that works, or none.
+                Err(why) => self.restart(why),
             }
         }
-        self.stopped = Some("The graphics driver stopped working.".to_owned());
     }
 }
 
@@ -325,8 +393,12 @@ impl ApplicationHandler<News> for App {
             attributes, TITLE, TITLE,
         );
         match events.create_window(attributes) {
-            Ok(window) => self.start_drawing(Arc::new(window)),
-            Err(_) => self.stopped = Some("minibrush couldn't open a window.".to_owned()),
+            Ok(window) => {
+                if let Err(why) = self.start_drawing(Arc::new(window)) {
+                    self.give_up(&why);
+                }
+            }
+            Err(_) => self.give_up(&"minibrush couldn't open a window."),
         }
         if let Some(path) = self.first.take() {
             self.run(Command::Open(path));
@@ -352,6 +424,18 @@ impl ApplicationHandler<News> for App {
 
     /// Comes after each batch of events, so many of them cost one drawing.
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if self.last_look_due(Instant::now()) {
+            // This doesn't ask for a redraw first. After a picture that got
+            // lost, Wayland would never say that it's time for the next.
+            self.draw();
+            // One is enough, or a hidden window would keep on trying.
+            self.last_look = None;
+            if let Some(screen) = &self.screen
+                && std::mem::take(&mut self.stale)
+            {
+                screen.window.request_redraw();
+            }
+        }
         if self.stopped.is_some() {
             events.exit();
         }
@@ -365,12 +449,42 @@ impl ApplicationHandler<News> for App {
         }
         if std::mem::take(&mut self.stale) {
             screen.window.request_redraw();
+            self.last_look
+                .get_or_insert_with(|| Instant::now() + LAST_LOOK);
         }
+        events.set_control_flow(match self.last_look {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        });
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         // Drivers can crash if the connection to the desktop goes first.
         self.screen = None;
+    }
+}
+
+/// Counts how often drawing had to start again lately, so that a driver that
+/// keeps failing doesn't keep the app busy forever.
+#[derive(Default)]
+struct Restarts {
+    recent: Vec<Instant>,
+}
+
+impl Restarts {
+    const MOST: usize = 5;
+    const LATELY: Duration = Duration::from_secs(60);
+
+    /// How long to wait before starting again. There is no next time if the
+    /// last ones were too close together.
+    fn next(&mut self, now: Instant) -> Option<Duration> {
+        self.recent.retain(|&at| now - at < Restarts::LATELY);
+        let before = self.recent.len();
+        if before == Restarts::MOST {
+            return None;
+        }
+        self.recent.push(now);
+        Some(Duration::from_millis(500) * before as u32)
     }
 }
 
@@ -507,7 +621,7 @@ struct Screen {
     view: ModelView,
 }
 
-/// How drawing in the window went.
+/// How drawing in the window went, if the screen still works.
 enum Frame {
     Shown,
     /// The window can't be seen or is about to change size. Either ends with
@@ -515,15 +629,13 @@ enum Frame {
     Skipped,
     /// Worth another try.
     Late,
-    /// Nothing more can be drawn with this [`Screen`].
-    Lost,
 }
 
 impl Screen {
     fn new(window: Arc<Window>) -> Result<Screen, GpuError> {
         let (gpu, surface) = pollster::block_on(Gpu::for_window(window.clone()))?;
         Ok(Screen {
-            view: ModelView::new(&gpu),
+            view: gpu.attempt(|| ModelView::new(&gpu))?,
             title: String::new(),
             window,
             gpu,
@@ -532,7 +644,7 @@ impl Screen {
         })
     }
 
-    fn show(&mut self, model: &OpenModel) {
+    fn show(&mut self, model: &OpenModel) -> Result<(), GpuError> {
         let paint = &model.paint;
         self.view.set_model(
             &self.gpu,
@@ -543,50 +655,59 @@ impl Screen {
                 px: &paint.px,
                 entries: &paint.entries,
             },
-        );
+        )
     }
 
-    fn draw(&mut self, size: UVec2, camera: &Camera) -> Frame {
+    fn draw(&mut self, size: UVec2, camera: &Camera) -> Result<Frame, GpuError> {
         // A window with no size is minimised.
         if size.min_element() == 0 {
-            return Frame::Skipped;
+            return Ok(Frame::Skipped);
         }
         let most = self.gpu.device.limits().max_texture_dimension_2d;
         let fits = size.min(UVec2::splat(most));
         if self.layers.as_ref().is_none_or(|(old, _)| *old != fits) {
-            self.set_size(fits);
+            self.set_size(fits)?;
         }
-        let mut frame = self.surface.get_current_texture();
+        let mut frame = self.next_frame()?;
         if let CurrentSurfaceTexture::Outdated = frame {
-            self.set_size(fits);
-            frame = self.surface.get_current_texture();
+            self.set_size(fits)?;
+            frame = self.next_frame()?;
         }
         let frame = match frame {
             CurrentSurfaceTexture::Success(frame) | CurrentSurfaceTexture::Suboptimal(frame) => {
                 frame
             }
             CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Occluded => {
-                return Frame::Skipped;
+                return Ok(Frame::Skipped);
             }
-            CurrentSurfaceTexture::Timeout => return Frame::Late,
-            CurrentSurfaceTexture::Lost | CurrentSurfaceTexture::Validation => return Frame::Lost,
+            CurrentSurfaceTexture::Timeout => return Ok(Frame::Late),
+            CurrentSurfaceTexture::Lost | CurrentSurfaceTexture::Validation => {
+                return Err(GpuError::Lost);
+            }
         };
         let (_, layers) = self.layers.as_ref().expect("just made");
         let gpu = &self.gpu;
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        let picture = frame.texture.create_view(&Default::default());
-        let matrix = camera.matrix(size.as_vec2());
-        layers.draw(gpu, &mut encoder, &picture, BACKGROUND, |pass| {
-            self.view.draw(pass, gpu, matrix)
-        });
-        gpu.queue.submit([encoder.finish()]);
-        // On Wayland, this holds back the next drawing until it can be seen.
-        self.window.pre_present_notify();
-        gpu.queue.present(frame);
-        Frame::Shown
+        gpu.attempt(|| {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let picture = frame.texture.create_view(&Default::default());
+            let matrix = camera.matrix(size.as_vec2());
+            layers.draw(gpu, &mut encoder, &picture, BACKGROUND, |pass| {
+                self.view.draw(pass, gpu, matrix)
+            });
+            gpu.queue.submit([encoder.finish()]);
+            // On Wayland, this holds back the next drawing until it can be seen.
+            self.window.pre_present_notify();
+            gpu.queue.present(frame);
+        })?;
+        Ok(Frame::Shown)
     }
 
-    fn set_size(&mut self, size: UVec2) {
+    /// Only for a surface that has a size, as wgpu panics without one.
+    fn next_frame(&self) -> Result<CurrentSurfaceTexture, GpuError> {
+        self.gpu.attempt(|| self.surface.get_current_texture())
+    }
+
+    fn set_size(&mut self, size: UVec2) -> Result<(), GpuError> {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: self.gpu.format,
@@ -601,15 +722,16 @@ impl Screen {
         };
         // Frees the old ones first, as they can be large.
         self.layers = None;
-        self.surface.configure(&self.gpu.device, &config);
-        self.layers = Some((size, Layers::new(&self.gpu, size)));
+        self.gpu
+            .attempt(|| self.surface.configure(&self.gpu.device, &config))?;
+        self.layers = Some((size, Layers::new(&self.gpu, size)?));
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::{Receiver, channel};
-    use std::time::Duration;
 
     use minibrush_core::glam::Vec3;
     use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -839,6 +961,68 @@ mod tests {
         let (_, size) = starting_layout(1_000_000);
         assert!(ModelView::has_room(&roomy, 1_000_000, 0, size));
         assert!(!ModelView::has_room(&roomy, 1, usize::MAX, size));
+    }
+
+    #[test]
+    fn a_model_the_graphics_card_would_not_take_leaves_the_old_one() {
+        for (why, message) in [
+            (
+                GpuError::NoMemory,
+                "There isn't enough graphics memory to show this model. \
+                 Closing other programs may help.",
+            ),
+            (
+                GpuError::Lost,
+                "The graphics driver couldn't show this model.",
+            ),
+        ] {
+            let (mut app, news) = app();
+            let file = TempFile::triangle("refused.gltf", 40.0);
+            app.camera.spin(vec2(50.0, 5.0));
+            let before = (width(&app), view(&app));
+            app.run(file.open());
+            let News::Opened(_, Ok(model)) = next(&news) else {
+                panic!("it opens");
+            };
+            app.opened(model, Err(why));
+            assert_eq!(app.message.as_deref(), Some(message));
+            assert_eq!((width(&app), view(&app)), before);
+            assert!(app.stopped.is_none());
+        }
+    }
+
+    #[test]
+    fn new_starts_run_out_when_they_come_too_fast() {
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut restarts = Restarts::default();
+        // The first is at once, and then the driver gets more and more time.
+        let pauses: Vec<_> = (0..5).map(|i| restarts.next(after(i)).unwrap()).collect();
+        assert_eq!(pauses[0], Duration::ZERO);
+        assert!(pauses.is_sorted_by(|a, b| a < b));
+        assert!(pauses.iter().sum::<Duration>() <= Duration::from_secs(5));
+        assert_eq!(restarts.next(after(5)), None);
+        assert_eq!(restarts.next(after(30_000)), None);
+        // It has been fine for long enough.
+        assert_eq!(restarts.next(after(60_005)), Some(Duration::ZERO));
+
+        // Now and then can go on forever.
+        let mut restarts = Restarts::default();
+        for i in 0..100 {
+            assert!(restarts.next(after(i * 15_000)).is_some());
+        }
+    }
+
+    #[test]
+    fn a_last_look_follows_the_last_drawing() {
+        let (mut app, _) = app();
+        let now = Instant::now();
+        assert!(!app.last_look_due(now));
+        app.last_look = Some(now + LAST_LOOK);
+        assert!(!app.last_look_due(now));
+        assert!(app.last_look_due(now + LAST_LOOK));
+        // Then the app rests.
+        assert!(!app.last_look_due(now + 100 * LAST_LOOK));
     }
 
     #[test]

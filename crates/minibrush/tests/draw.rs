@@ -2,7 +2,7 @@
 
 use std::f32::consts::TAU;
 
-use minibrush::{Camera, Gpu, ModelView, Picture, render_to_rgba};
+use minibrush::{Camera, Gpu, GpuError, ModelView, Picture, render_to_rgba};
 use minibrush_core::glam::{Mat4, Quat, UVec2, Vec2, Vec3, uvec2, vec2, vec3};
 use minibrush_core::{Bvh, MeshCopy, Model, SourceTri, URect};
 use wgpu::TextureFormat;
@@ -70,13 +70,14 @@ impl Scene {
                 px,
                 entries,
             },
-        );
+        )
+        .unwrap();
         view
     }
 }
 
 fn draw(gpu: &Gpu, view: &ModelView, size: UVec2, clear: [u8; 4], matrix: Mat4) -> Image {
-    let px = render_to_rgba(gpu, size, clear, |pass| view.draw(pass, gpu, matrix));
+    let px = render_to_rgba(gpu, size, clear, |pass| view.draw(pass, gpu, matrix)).unwrap();
     assert_eq!(px.len() as u32, size.element_product());
     Image { size, px }
 }
@@ -167,7 +168,7 @@ fn every_shade_survives_every_format() {
             assert_eq!(image.at(x, y), *entry, "{format:?}");
         }
         for clear in entries.iter().step_by(15) {
-            let blank = render_to_rgba(&gpu, uvec2(3, 2), *clear, |_| {});
+            let blank = render_to_rgba(&gpu, uvec2(3, 2), *clear, |_| {}).unwrap();
             assert_eq!(blank, [*clear; 6], "{format:?}");
         }
     }
@@ -430,7 +431,8 @@ fn a_new_model_replaces_the_old_one() {
                 px,
                 entries,
             },
-        );
+        )
+        .unwrap();
         show(&view)
     };
     let mut square = Scene::default();
@@ -446,4 +448,74 @@ fn a_new_model_replaces_the_old_one() {
     broken.plain([Vec3::ZERO, Vec3::X, Vec3::X], 0);
     broken.plain([Vec3::splat(f32::NAN), Vec3::X, Vec3::Y], 0);
     assert_eq!(set(&broken, uvec2(1, 1), &[0], &[RED]), BLUE);
+}
+
+#[test]
+fn a_model_that_does_not_fit_leaves_the_old_one() {
+    let gpu = gpu();
+    let mut scene = Scene::default();
+    scene.square(Vec2::ZERO, Vec2::ONE);
+    let mut view = scene.view(&gpu, uvec2(1, 1), &[0], &[RED]);
+    let wide = gpu.device.limits().max_texture_dimension_2d + 1;
+    let set = view.set_model(
+        &gpu,
+        &Picture {
+            model: &scene.model(),
+            uv: &scene.uv,
+            size: uvec2(wide, 1),
+            px: &vec![0; wide as usize],
+            entries: &[GREEN],
+        },
+    );
+    assert!(matches!(set, Err(GpuError::NoMemory)));
+    let image = draw(&gpu, &view, uvec2(8, 8), BLUE, flat(1.0));
+    assert_eq!(image.share(0.5, 0.5), RED);
+}
+
+#[test]
+fn a_lost_graphics_card_is_an_error_and_not_a_crash() {
+    // wgpu either knows already or finds out while something is tried.
+    for known in [true, false] {
+        for first in 0..4 {
+            let gpu = gpu();
+            let mut scene = Scene::default();
+            scene.square(Vec2::ZERO, Vec2::ONE);
+            let mut view = scene.view(&gpu, uvec2(1, 1), &[0], &[RED]);
+            gpu.device.destroy();
+            if known {
+                gpu.device.poll(wgpu::PollType::Poll).unwrap();
+            }
+            for step in 0..4 {
+                match (first + step) % 4 {
+                    0 => {
+                        let set = view.set_model(
+                            &gpu,
+                            &Picture {
+                                model: &scene.model(),
+                                uv: &scene.uv,
+                                size: uvec2(1, 1),
+                                px: &[0],
+                                entries: &[GREEN],
+                            },
+                        );
+                        assert!(matches!(set, Err(GpuError::Lost)));
+                    }
+                    1 => {
+                        let all = URect {
+                            min: UVec2::ZERO,
+                            max: UVec2::ONE,
+                        };
+                        view.update_pixels(&gpu, uvec2(1, 1), &[0], all);
+                    }
+                    2 => view.update_palette(&gpu, &[BLUE]),
+                    _ => {
+                        let drawn = render_to_rgba(&gpu, uvec2(8, 8), BLACK, |pass| {
+                            view.draw(pass, &gpu, flat(1.0))
+                        });
+                        assert!(matches!(drawn, Err(GpuError::Lost)));
+                    }
+                }
+            }
+        }
+    }
 }

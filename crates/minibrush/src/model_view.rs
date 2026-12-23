@@ -6,10 +6,9 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 use minibrush_core::glam::{Mat4, UVec2, Vec2};
 use minibrush_core::{Model, URect};
-use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
-use crate::Gpu;
 use crate::gpu::{DEPTH_FORMAT, extent};
+use crate::{Gpu, GpuError};
 
 /// A palette can't have more, as a pixel is one byte.
 const MAX_ENTRIES: usize = 256;
@@ -115,8 +114,7 @@ impl ModelView {
     }
 
     /// Whether the graphics card can hold a model with this many triangles and
-    /// copies, painted with a picture of this size. [`ModelView::set_model`]
-    /// panics if it can't.
+    /// copies, painted with a picture of this size, if it has the memory.
     pub fn has_room(limits: &wgpu::Limits, tris: usize, copies: usize, size: UVec2) -> bool {
         let fits =
             |count: usize, each: usize| count.saturating_mul(each) as u64 <= limits.max_buffer_size;
@@ -125,10 +123,22 @@ impl ModelView {
             && fits(copies.saturating_add(1), size_of::<Mat4>())
     }
 
-    /// Shows another model, or the same one laid out differently.
-    pub fn set_model(&mut self, gpu: &Gpu, p: &Picture) {
+    /// Shows another model, or the same one laid out differently. The old one
+    /// stays if this fails, though a lost card won't draw it either.
+    pub fn set_model(&mut self, gpu: &Gpu, p: &Picture) -> Result<(), GpuError> {
         assert_eq!(p.uv.len(), p.model.tris.len());
-        self.shown = None;
+        let (tris, copies) = (p.uv.len(), p.model.copies.len());
+        if !ModelView::has_room(&gpu.device.limits(), tris, copies, p.size) {
+            return Err(GpuError::NoMemory);
+        }
+        self.shown = gpu.attempt(|| self.prepare(gpu, p))?;
+        self.update_palette(gpu, p.entries);
+        Ok(())
+    }
+
+    /// Sends a model to the graphics card. Nothing comes back if there is
+    /// nothing in it to see.
+    fn prepare(&self, gpu: &Gpu, p: &Picture) -> Option<Shown> {
         // Copies draw a range of surfaces, so those have to be together.
         // The sort is stable, so equal faces stay in the order picking uses.
         let mut order: Vec<usize> = (0..p.uv.len())
@@ -136,7 +146,7 @@ impl ModelView {
             .collect();
         order.sort_by_key(|&t| p.model.tris[t].surface);
         if order.is_empty() || p.size.min_element() == 0 {
-            return;
+            return None;
         }
         let corners: Vec<Corner> = order.iter().flat_map(|&t| corners(p, t)).collect();
 
@@ -164,11 +174,16 @@ impl ModelView {
         batches.retain(|b| !b.corners.is_empty());
 
         let buffer = |label, contents: &[u8]| {
-            gpu.device.create_buffer_init(&BufferInitDescriptor {
+            // wgpu's own way of filling a new buffer panics if the card is lost
+            // or out of memory.
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                contents,
-                usage: wgpu::BufferUsages::VERTEX,
-            })
+                size: contents.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            gpu.queue.write_buffer(&buffer, 0, contents);
+            buffer
         };
         let places: Vec<[f32; 16]> = places.iter().map(Mat4::to_cols_array).collect();
         let pixels = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -183,7 +198,7 @@ impl ModelView {
             texture_binding_view_dimension: None,
         });
         let view = pixels.create_view(&Default::default());
-        self.shown = Some(Shown {
+        let shown = Shown {
             bind_group: gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("model"),
                 layout: &self.layout,
@@ -202,43 +217,21 @@ impl ModelView {
             corners: buffer("corners", bytemuck::cast_slice(&corners)),
             places: buffer("places", bytemuck::cast_slice(&places)),
             batches,
-        });
+        };
         let all = URect {
             min: UVec2::ZERO,
             max: p.size,
         };
-        self.update_pixels(gpu, p.size, p.px, all);
-        self.update_palette(gpu, p.entries);
+        shown.update_pixels(gpu, p.size, p.px, all);
+        Some(shown)
     }
 
     /// Sends the pixels inside `area`. `px` is the whole picture, and has to
     /// be as large as the one the model came with.
     pub fn update_pixels(&mut self, gpu: &Gpu, size: UVec2, px: &[u8], area: URect) {
-        let Some(shown) = &self.shown else { return };
-        let full = shown.pixels.size();
-        assert_eq!(size, UVec2::new(full.width, full.height));
-        assert_eq!(px.len(), size.element_product() as usize);
-        let (min, max) = (area.min, area.max.min(size));
-        if min.cmpge(max).any() {
-            return;
+        if let Some(shown) = &self.shown {
+            shown.update_pixels(gpu, size, px, area);
         }
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                origin: wgpu::Origin3d {
-                    x: min.x,
-                    y: min.y,
-                    z: 0,
-                },
-                ..shown.pixels.as_image_copy()
-            },
-            &px[(min.y * size.x + min.x) as usize..],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(size.x),
-                rows_per_image: None,
-            },
-            extent(max - min),
-        );
     }
 
     /// Replaces the whole palette. Pixels beyond the end of it are clear.
@@ -276,6 +269,35 @@ impl ModelView {
                 pass.draw(batch.corners.clone(), 0..batch.places.len() as u32);
             }
         }
+    }
+}
+
+impl Shown {
+    fn update_pixels(&self, gpu: &Gpu, size: UVec2, px: &[u8], area: URect) {
+        let full = self.pixels.size();
+        assert_eq!(size, UVec2::new(full.width, full.height));
+        assert_eq!(px.len(), size.element_product() as usize);
+        let (min, max) = (area.min, area.max.min(size));
+        if min.cmpge(max).any() {
+            return;
+        }
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d {
+                    x: min.x,
+                    y: min.y,
+                    z: 0,
+                },
+                ..self.pixels.as_image_copy()
+            },
+            &px[(min.y * size.x + min.x) as usize..],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.x),
+                rows_per_image: None,
+            },
+            extent(max - min),
+        );
     }
 }
 
@@ -367,4 +389,56 @@ fn corners(p: &Picture, tri: usize) -> [Corner; 3] {
         uv: uv[k].to_array(),
         area,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use minibrush_core::SourceTri;
+    use minibrush_core::glam::{vec2, vec3};
+
+    use super::*;
+    use crate::render_to_rgba;
+
+    #[test]
+    fn without_memory_for_another_model_the_old_one_stays() {
+        let mut gpu = pollster::block_on(Gpu::headless()).unwrap();
+        let mut view = ModelView::new(&gpu);
+        let tri = SourceTri {
+            pos: [
+                vec3(-1.0, -1.0, 0.0),
+                vec3(4.0, -1.0, 0.0),
+                vec3(-1.0, 4.0, 0.0),
+            ],
+            surface: 0,
+            weld_group: 0,
+        };
+        let model = Model::build(vec![tri], vec![]);
+        let red = Picture {
+            model: &model,
+            uv: &[[vec2(0.5, 0.5); 3]],
+            size: UVec2::ONE,
+            px: &[0],
+            entries: &[[255, 0, 0, 255]],
+        };
+        let shown = |gpu: &Gpu, view: &ModelView| {
+            render_to_rgba(gpu, UVec2::ONE, [0, 0, 0, 255], |pass| {
+                view.draw(pass, gpu, Mat4::from_scale(vec3(1.0, 1.0, 0.0)))
+            })
+            .unwrap()[0]
+        };
+        view.set_model(&gpu, &red).unwrap();
+        assert_eq!(shown(&gpu, &view), [255, 0, 0, 255]);
+
+        let green = Picture {
+            entries: &[[0, 255, 0, 255]],
+            ..red
+        };
+        gpu.starved = true;
+        let set = view.set_model(&gpu, &green);
+        assert!(matches!(set, Err(GpuError::NoMemory)));
+        gpu.starved = false;
+        assert_eq!(shown(&gpu, &view), [255, 0, 0, 255]);
+        view.set_model(&gpu, &green).unwrap();
+        assert_eq!(shown(&gpu, &view), [0, 255, 0, 255]);
+    }
 }

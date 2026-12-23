@@ -1,10 +1,14 @@
 //! Getting hold of the graphics card.
 
+use std::error::Error;
 use std::fmt;
+use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use minibrush_core::glam::UVec2;
-use wgpu::{Backends, TextureFormat};
+use wgpu::wgc::present::{ConfigureSurfaceError, SurfaceError};
+use wgpu::{Backends, ErrorFilter, TextureFormat};
 use winit::window::Window;
 
 /// For the depth attachment of every pass that draws a model.
@@ -19,6 +23,11 @@ pub struct Gpu {
     pub samples: u32,
     /// Whether the processor does the drawing.
     pub software: bool,
+    /// Set for good once nothing more can be drawn.
+    lost: Arc<AtomicBool>,
+    /// Makes everything run out of memory.
+    #[cfg(test)]
+    pub(crate) starved: bool,
 }
 
 /// Why nothing can be drawn. `Display` gives the text to show.
@@ -28,6 +37,11 @@ pub enum GpuError {
     NoDevice(wgpu::RequestDeviceError),
     NoSurface(wgpu::CreateSurfaceError),
     NoFormat,
+    /// The graphics card or its driver stopped, so everything has to be made
+    /// again with a new [`Gpu`].
+    Lost,
+    /// The rest still works.
+    NoMemory,
 }
 
 impl fmt::Display for GpuError {
@@ -45,17 +59,22 @@ impl fmt::Display for GpuError {
             GpuError::NoSurface(_) | GpuError::NoFormat => {
                 write!(f, "The graphics driver can't draw in this window.")
             }
+            GpuError::Lost => write!(f, "The graphics driver stopped working."),
+            GpuError::NoMemory => write!(
+                f,
+                "There isn't enough graphics memory. Closing other programs may help."
+            ),
         }
     }
 }
 
-impl std::error::Error for GpuError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl Error for GpuError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             GpuError::NoAdapter(e) => Some(e),
             GpuError::NoDevice(e) => Some(e),
             GpuError::NoSurface(e) => Some(e),
-            GpuError::NoFormat => None,
+            GpuError::NoFormat | GpuError::Lost | GpuError::NoMemory => None,
         }
     }
 }
@@ -96,6 +115,21 @@ impl Gpu {
             })
             .await
             .map_err(GpuError::NoDevice)?;
+        // Before anything else, as wgpu tells only once.
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |_, why| {
+            log(&format!("The graphics card is lost: {why}"));
+            flag.store(true, Ordering::Relaxed);
+        });
+        // For what happens outside of an attempt. Without this, wgpu panics.
+        let flag = lost.clone();
+        device.on_uncaptured_error(Arc::new(move |error| {
+            if !flag.load(Ordering::Relaxed) {
+                report(&error);
+                flag.store(true, Ordering::Relaxed);
+            }
+        }));
         let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         Ok(Gpu {
             device,
@@ -103,7 +137,65 @@ impl Gpu {
             format,
             samples: if software { 1 } else { 4 },
             software,
+            lost,
+            #[cfg(test)]
+            starved: false,
         })
+    }
+
+    /// Does something with the graphics card that it may not survive or have
+    /// memory for. All drawing belongs in one of these, because wgpu reports
+    /// most errors on the side and carries on with things that don't work.
+    ///
+    /// After [`GpuError::Lost`], this never does anything again. A mistake in
+    /// our own code panics in debug builds, and counts as lost in others.
+    pub fn attempt<T>(&self, work: impl FnOnce() -> T) -> Result<T, GpuError> {
+        if self.is_lost() {
+            return Err(GpuError::Lost);
+        }
+        let internal = self.device.push_error_scope(ErrorFilter::Internal);
+        let invalid = self.device.push_error_scope(ErrorFilter::Validation);
+        let memory = self.device.push_error_scope(ErrorFilter::OutOfMemory);
+        let done = work();
+        // These are ready at once, except in a browser.
+        let memory = pollster::block_on(memory.pop());
+        let invalid = pollster::block_on(invalid.pop());
+        let internal = pollster::block_on(internal.pop());
+
+        #[cfg(test)]
+        if self.starved {
+            return Err(GpuError::NoMemory);
+        }
+        if self.is_lost() {
+            return Err(GpuError::Lost);
+        }
+        // What couldn't be made is invalid too, so this comes first.
+        if memory.is_some() {
+            return Err(GpuError::NoMemory);
+        }
+        let Some(error) = invalid.or(internal) else {
+            return Ok(done);
+        };
+        if self.still_works() {
+            report(&error);
+        }
+        self.lost.store(true, Ordering::Relaxed);
+        Err(GpuError::Lost)
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Asks the device itself, as it can be gone before wgpu tells.
+    fn still_works(&self) -> bool {
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        buffer.get_mapped_range_mut(..).is_ok()
     }
 
     /// What to draw or clear with, so that `srgb` is what ends up in
@@ -134,7 +226,7 @@ pub struct Layers {
 
 impl Layers {
     /// `size` must not be zero.
-    pub fn new(gpu: &Gpu, size: UVec2) -> Layers {
+    pub fn new(gpu: &Gpu, size: UVec2) -> Result<Layers, GpuError> {
         let layer = |format| {
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("layer"),
@@ -149,10 +241,10 @@ impl Layers {
             });
             texture.create_view(&Default::default())
         };
-        Layers {
+        gpu.attempt(|| Layers {
             depth: layer(DEPTH_FORMAT),
             smooth: (gpu.samples > 1).then(|| layer(gpu.format)),
-        }
+        })
     }
 
     /// Draws one pass to `picture`, over the sRGB colour `clear`.
@@ -233,6 +325,38 @@ async fn adapter(
         .map_err(GpuError::NoAdapter)
 }
 
+/// Makes sure that somebody sees an error that shouldn't happen.
+fn report(error: &wgpu::Error) {
+    if cfg!(debug_assertions)
+        && !matches!(error, wgpu::Error::OutOfMemory { .. })
+        && !surface_is_gone(error)
+    {
+        panic!("{error}");
+    }
+    log(&error.to_string());
+}
+
+/// Unlike `eprintln`, it's fine if the terminal is gone.
+fn log(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+/// Whether this is about a window that can't be drawn in any more. wgpu calls
+/// that a mistake in our code.
+fn surface_is_gone(error: &wgpu::Error) -> bool {
+    let causes = std::iter::successors(Some(error as &dyn Error), |&e| e.source());
+    causes.into_iter().any(|cause| {
+        use ConfigureSurfaceError::*;
+        matches!(
+            cause.downcast_ref(),
+            // The formats change with the screen that the window is on.
+            Some(
+                InvalidSurface | UnsupportedQueueFamily | UnsupportedFormat { .. } | GpuWaitTimeout
+            )
+        ) || matches!(cause.downcast_ref(), Some(SurfaceError::Invalid))
+    })
+}
+
 /// Colours are sRGB bytes already, so a format that leaves them alone is best.
 fn pick_format(formats: &[TextureFormat]) -> Option<TextureFormat> {
     use TextureFormat::*;
@@ -253,5 +377,79 @@ mod tests {
         assert_eq!(pick(&[Rgba16Float, Rgba8UnormSrgb]), Some(Rgba8UnormSrgb));
         assert_eq!(pick(&[Rgba16Float]), None);
         assert_eq!(pick(&[]), None);
+    }
+
+    /// Nothing may be this large, so asking for it is a mistake.
+    fn mistake(gpu: &Gpu) -> wgpu::Buffer {
+        gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::MAX,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        })
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic = "greater than the maximum buffer size"]
+    fn our_own_mistakes_are_loud() {
+        let gpu = pollster::block_on(Gpu::headless()).unwrap();
+        let _ = gpu.attempt(|| mistake(&gpu));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic = "greater than the maximum buffer size"]
+    fn our_own_mistakes_are_loud_outside_an_attempt_too() {
+        let gpu = pollster::block_on(Gpu::headless()).unwrap();
+        mistake(&gpu);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic = "parsing error"]
+    fn a_broken_shader_is_loud() {
+        let gpu = pollster::block_on(Gpu::headless()).unwrap();
+        let _ = gpu.attempt(|| {
+            gpu.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: None,
+                    source: wgpu::ShaderSource::Wgsl("nonsense".into()),
+                })
+        });
+    }
+
+    #[test]
+    fn nothing_is_tried_once_the_card_is_gone() {
+        let gpu = pollster::block_on(Gpu::headless()).unwrap();
+        assert_eq!(gpu.attempt(|| 5).unwrap(), 5);
+        gpu.device.destroy();
+        // It says so at the next chance.
+        gpu.device.poll(wgpu::PollType::Poll).unwrap();
+        let tried = gpu.attempt(|| panic!("the card is gone"));
+        assert!(matches!(tried, Err::<(), _>(GpuError::Lost)));
+        // Things made before can still be used by mistake after that.
+        mistake(&gpu);
+    }
+
+    #[test]
+    fn a_window_that_stops_working_is_not_our_mistake() {
+        use wgpu::wgc::{error::ContextError, present};
+        let error = |source: Box<dyn std::error::Error + Send + Sync>| wgpu::Error::Validation {
+            source: Box::new(ContextError {
+                fn_ident: "",
+                source,
+                label: String::new(),
+            }),
+            description: String::new(),
+        };
+        use present::ConfigureSurfaceError::*;
+        assert!(surface_is_gone(&error(Box::new(InvalidSurface))));
+        assert!(surface_is_gone(&error(Box::new(UnsupportedQueueFamily))));
+        assert!(!surface_is_gone(&error(Box::new(ZeroArea))));
+        assert!(!surface_is_gone(&error(Box::new(PreviousOutputExists))));
+        use present::SurfaceError::*;
+        assert!(surface_is_gone(&error(Box::new(Invalid))));
+        assert!(!surface_is_gone(&error(Box::new(NotConfigured))));
     }
 }
