@@ -385,19 +385,19 @@ fn lay_flat(m: &Model, t: usize) -> Triangle {
 }
 
 /// Positive when counter-clockwise.
-fn area([a, b, c]: Triangle) -> f64 {
+pub(crate) fn area([a, b, c]: Triangle) -> f64 {
     (b - a).perp_dot(c - a) / 2.0
 }
 
 /// The smallest of the three heights.
-fn height(t: Triangle) -> f64 {
+pub(crate) fn height(t: Triangle) -> f64 {
     let [a, b, c] = t;
     let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
     2.0 * area(t) / longest
 }
 
 /// The area that two counter-clockwise triangles have in common.
-fn shared_area(s: Triangle, t: Triangle) -> f64 {
+pub(crate) fn shared_area(s: Triangle, t: Triangle) -> f64 {
     // What is left of `s`, close to zero to lose no precision. Each side of
     // `t` cuts off a part and adds at most one corner.
     let mut shape = [DVec2::ZERO; 6];
@@ -501,13 +501,13 @@ fn smallest_rectangle(hull: &[DVec2]) -> f64 {
 }
 
 #[derive(Clone, Copy)]
-struct Box2 {
-    lo: DVec2,
-    hi: DVec2,
+pub(crate) struct Box2 {
+    pub(crate) lo: DVec2,
+    pub(crate) hi: DVec2,
 }
 
 impl Box2 {
-    fn around(points: &[DVec2]) -> Box2 {
+    pub(crate) fn around(points: &[DVec2]) -> Box2 {
         let nothing = Box2 {
             lo: DVec2::INFINITY,
             hi: DVec2::NEG_INFINITY,
@@ -518,20 +518,20 @@ impl Box2 {
         })
     }
 
-    fn meets(&self, other: &Box2) -> bool {
+    pub(crate) fn meets(&self, other: &Box2) -> bool {
         self.lo.cmplt(other.hi).all() && other.lo.cmplt(self.hi).all()
     }
 }
 
 /// Things linked into groups. Each group is known by its lowest member.
-struct Links(Vec<usize>);
+pub(crate) struct Links(Vec<usize>);
 
 impl Links {
-    fn new(count: usize) -> Links {
+    pub(crate) fn new(count: usize) -> Links {
         Links((0..count).collect())
     }
 
-    fn first(&mut self, mut i: usize) -> usize {
+    pub(crate) fn first(&mut self, mut i: usize) -> usize {
         while self.0[i] != i {
             self.0[i] = self.0[self.0[i]];
             i = self.0[i];
@@ -539,7 +539,7 @@ impl Links {
         i
     }
 
-    fn link(&mut self, i: usize, j: usize) {
+    pub(crate) fn link(&mut self, i: usize, j: usize) {
         let (i, j) = (self.first(i), self.first(j));
         self.0[i.max(j)] = i.min(j);
     }
