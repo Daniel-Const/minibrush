@@ -62,7 +62,8 @@ pub struct Tri {
 #[derive(Clone, Debug)]
 pub struct Face {
     pub tris: Vec<u32>,
-    /// The outline as vertex indices, in winding order.
+    /// The outline as vertex indices, in winding order. A degenerate
+    /// triangle's face can repeat an index here, and its normal is zero.
     pub corners: Vec<u32>,
     pub normal: Vec3,
     pub part: u32,
@@ -71,7 +72,8 @@ pub struct Face {
 #[derive(Clone, Debug)]
 pub struct Edge {
     pub v: [u32; 2],
-    /// Every triangle on this edge, in ascending order.
+    /// The sound triangles on this edge, in ascending order. Degenerate ones
+    /// are left out, so this is empty if only they touch it.
     pub tris: Vec<u32>,
     /// The diagonal of a quad.
     pub inside_face: bool,
@@ -111,10 +113,12 @@ impl Model {
             }
             i
         }
-        for edge in &self.edges {
-            for &t in &edge.tris[1..] {
-                let a = root(&mut parent, edge.tris[0] as usize);
-                let b = root(&mut parent, t as usize);
+        // Every triangle counts here, degenerate ones included.
+        let mut first = vec![None; self.edges.len()];
+        for (i, edges) in self.tri_edges.iter().enumerate() {
+            for &e in edges {
+                let j = *first[e as usize].get_or_insert(i);
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
                 parent[a.max(b)] = a.min(b);
             }
         }
@@ -233,10 +237,8 @@ fn make_edges(tris: &[Tri]) -> (Vec<Edge>, Vec<[u32; 3]>) {
                     });
                     edges.len() as u32 - 1
                 });
-                // A degenerate triangle can run along the same edge twice.
-                let on_edge = &mut edges[e as usize].tris;
-                if on_edge.last() != Some(&(i as u32)) {
-                    on_edge.push(i as u32);
+                if !t.degenerate {
+                    edges[e as usize].tris.push(i as u32);
                 }
                 e
             })
@@ -258,7 +260,7 @@ fn fold(tris: &[Tri], edge: &Edge) -> f32 {
     let (s, t) = (&tris[i as usize], &tris[j as usize]);
     let [a, b] = edge.v;
     // Matching winding means the two cross the edge in opposite directions.
-    if s.degenerate || t.degenerate || runs(s, a, b) == runs(t, a, b) {
+    if runs(s, a, b) == runs(t, a, b) {
         return PI;
     }
     s.normal.angle_between(t.normal)

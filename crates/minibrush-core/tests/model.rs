@@ -129,6 +129,15 @@ fn squarest_pairs_are_taken_first() {
 }
 
 #[test]
+fn a_better_partner_beats_an_earlier_one() {
+    let grid = open_grid(2, 1);
+    // Triangle 0 now meets a skewed partner (1) before its square one (2).
+    let m = build([0, 3, 1, 2].map(|i| grid[i]).to_vec());
+    let faces: Vec<&[u32]> = m.faces.iter().map(|f| f.tris.as_slice()).collect();
+    assert_eq!(faces, [[0, 2], [1, 3]]);
+}
+
+#[test]
 fn outlines_and_normals_follow_the_winding() {
     for m in [build(cube()), build(cylinder(8)), build(ball(6, 10))] {
         for f in &m.faces {
@@ -155,7 +164,7 @@ fn edges_and_triangles_agree() {
                 let mut got = edge.v;
                 got.sort();
                 assert_eq!(got, ends);
-                assert!(edge.tris.contains(&(i as u32)));
+                assert_eq!(edge.tris.contains(&(i as u32)), !t.degenerate);
             }
         }
         for (i, f) in m.faces.iter().enumerate() {
@@ -183,9 +192,11 @@ fn messy_input_is_safe() {
         assert_eq!(m.edges[e as usize].tris, [1, 2]);
         assert_eq!(m.edges[e as usize].angle, PI);
     }
-    // Triangles 0, 3, 4 and 5 all sit on the edge from the origin to X.
+    // Triangles 3, 4 and 5 share the edge from the origin to X. The zero-area
+    // triangle 0 lies on it too, but is not listed.
     let busy = &m.edges[m.tri_edges[3][0] as usize];
-    assert_eq!(busy.tris, [0, 3, 4, 5]);
+    assert!(m.tri_edges[0].contains(&m.tri_edges[3][0]));
+    assert_eq!(busy.tris, [3, 4, 5]);
     assert_eq!((busy.angle, busy.inside_face), (PI, false));
 }
 
@@ -201,6 +212,28 @@ fn slivers_with_welded_corners_are_degenerate() {
     for e in &m.edges {
         assert!(e.tris.windows(2).all(|w| w[0] < w[1]), "no repeats: {e:?}");
     }
+}
+
+#[test]
+fn slivers_do_not_block_a_quad() {
+    let mut tris = bent_quad(0.0);
+    let (a, c) = (tris[0].pos[0], tris[0].pos[2]);
+    // Zero area, lying along the shared diagonal and on to a point of its own.
+    let beyond = c + (c - a);
+    tris.push(tri(a, c, beyond));
+    let m = build(tris);
+
+    assert_eq!(m.faces.len(), 2);
+    assert_eq!(m.faces[0].tris, [0, 1]);
+    let diagonal = &m.edges[m.tri_edges[2][0] as usize];
+    assert_eq!(diagonal.tris, [0, 1]);
+    assert!(diagonal.inside_face && diagonal.angle == 0.0);
+    // Edges only the sliver touches are still named, with nothing on them.
+    for &e in &m.tri_edges[2][1..] {
+        let e = &m.edges[e as usize];
+        assert!(e.tris.is_empty() && e.angle == PI && !e.inside_face);
+    }
+    assert_eq!(m.part_count, 1, "the sliver stays with what it touches");
 }
 
 #[test]
