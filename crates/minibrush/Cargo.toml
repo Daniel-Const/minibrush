@@ -3,15 +3,17 @@ name = "minibrush"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+# So that `cargo run` means the app, not xtask.
+default-run = "minibrush"
 
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"] }
 minibrush-core = { path = "../minibrush-core" }
+minibrush-io = { path = "../minibrush-io" }
+pollster.workspace = true
+rfd.workspace = true
 wgpu.workspace = true
 winit.workspace = true
-
-[dev-dependencies]
-pollster.workspace = true
 
 [lints]
 workspace = true

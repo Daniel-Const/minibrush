@@ -1,5 +1,6 @@
 //! The app: camera, drawing and window.
 
+pub mod app;
 pub mod camera;
 pub mod gpu;
 pub mod model_view;

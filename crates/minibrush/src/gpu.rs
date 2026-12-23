@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use minibrush_core::glam::UVec2;
 use wgpu::{Backends, TextureFormat};
 use winit::window::Window;
 
@@ -121,6 +122,82 @@ impl Gpu {
             }
         });
         [r, g, b, a]
+    }
+}
+
+/// What drawing a picture needs besides the picture itself. It fits one size.
+pub struct Layers {
+    depth: wgpu::TextureView,
+    /// Drawn to first, where there is anti-aliasing.
+    smooth: Option<wgpu::TextureView>,
+}
+
+impl Layers {
+    /// `size` must not be zero.
+    pub fn new(gpu: &Gpu, size: UVec2) -> Layers {
+        let layer = |format| {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("layer"),
+                size: extent(size),
+                mip_level_count: 1,
+                sample_count: gpu.samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            texture.create_view(&Default::default())
+        };
+        Layers {
+            depth: layer(DEPTH_FORMAT),
+            smooth: (gpu.samples > 1).then(|| layer(gpu.format)),
+        }
+    }
+
+    /// Draws one pass to `picture`, over the sRGB colour `clear`.
+    pub fn draw(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        picture: &wgpu::TextureView,
+        clear: [u8; 4],
+        draw: impl FnOnce(&mut wgpu::RenderPass),
+    ) {
+        let [r, g, b, a] = gpu.shader_colour(clear).map(f64::from);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("picture"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: self.smooth.as_ref().unwrap_or(picture),
+                depth_slice: None,
+                resolve_target: self.smooth.as_ref().map(|_| picture),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                    store: match self.smooth {
+                        Some(_) => wgpu::StoreOp::Discard,
+                        None => wgpu::StoreOp::Store,
+                    },
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        draw(&mut pass);
+    }
+}
+
+pub(crate) fn extent(size: UVec2) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: size.x,
+        height: size.y,
+        depth_or_array_layers: 1,
     }
 }
 

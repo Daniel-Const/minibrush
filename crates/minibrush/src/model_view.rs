@@ -9,7 +9,7 @@ use minibrush_core::{Model, URect};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 use crate::Gpu;
-use crate::gpu::DEPTH_FORMAT;
+use crate::gpu::{DEPTH_FORMAT, extent};
 
 /// A palette can't have more, as a pixel is one byte.
 const MAX_ENTRIES: usize = 256;
@@ -112,6 +112,17 @@ impl ModelView {
             }),
             shown: None,
         }
+    }
+
+    /// Whether the graphics card can hold a model with this many triangles and
+    /// copies, painted with a picture of this size. [`ModelView::set_model`]
+    /// panics if it can't.
+    pub fn has_room(limits: &wgpu::Limits, tris: usize, copies: usize, size: UVec2) -> bool {
+        let fits =
+            |count: usize, each: usize| count.saturating_mul(each) as u64 <= limits.max_buffer_size;
+        size.max_element() <= limits.max_texture_dimension_2d
+            && fits(tris, 3 * size_of::<Corner>())
+            && fits(copies.saturating_add(1), size_of::<Mat4>())
     }
 
     /// Shows another model, or the same one laid out differently.
@@ -356,12 +367,4 @@ fn corners(p: &Picture, tri: usize) -> [Corner; 3] {
         uv: uv[k].to_array(),
         area,
     })
-}
-
-fn extent(size: UVec2) -> wgpu::Extent3d {
-    wgpu::Extent3d {
-        width: size.x,
-        height: size.y,
-        depth_or_array_layers: 1,
-    }
 }
