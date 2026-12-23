@@ -13,8 +13,10 @@ use glam::{DVec2, Vec2};
 use crate::Model;
 
 /// Two sides of an edge this close lie on each other, as a share of the
-/// smallest height of the triangles there.
-const SAME_PLACE: f64 = 1e-4;
+/// smallest height of the triangles there. Joining them moves corners by that
+/// much, after overlaps were looked for and also in smaller triangles nearby,
+/// so it has to be tiny.
+const SAME_PLACE: f64 = 1e-5;
 /// Triangles may share this much of the smaller one's area. It has to cover
 /// the noise in a flat surface, and no more than that.
 const MAX_OVERLAP: f64 = 5e-5;
@@ -36,9 +38,13 @@ pub struct Seams {
 
 /// A flat piece of the surface, at its true size.
 ///
-/// It is seen from the front: with x to the right and y up, every triangle is
-/// counter-clockwise, as it is on the model. The lowest x and y are zero.
+/// It is seen from the front: with x to the right and y up, triangles are
+/// counter-clockwise, as they are on the model. The lowest x and y are zero.
 /// Which way it is turned means nothing.
+///
+/// Slivers are the exception. A triangle thinner than about a millionth of the
+/// model is lost in the rounding of `points`, and may come out flat or
+/// mirrored. It covers no area worth painting, but don't rely on its direction.
 #[derive(Clone, Debug)]
 pub struct Island {
     /// Indices into [`Model::tris`], ascending. Never degenerate ones.
@@ -56,8 +62,9 @@ pub struct Island {
 
 /// Chooses seams and unfolds along them, into few pieces with compact shapes.
 ///
-/// The seams are those of [`unfold`]. The islands are in the order of their
-/// first triangles.
+/// The seams mean the same as those of [`unfold`]. Unfolding along them nearly
+/// always gives the same islands again, but on uneven ground it can add a seam
+/// or two. The islands are in the order of their first triangles.
 pub fn auto_unfold(m: &Model) -> (Seams, Vec<Island>) {
     Unfolding::new(m, &[], true).finish()
 }
@@ -203,32 +210,55 @@ impl<'a> Unfolding<'a> {
         [flat[k], flat[(k + 1) % 3]]
     }
 
-    /// Whether any triangles of `a` and the moved `b` lie over each other.
-    fn overlap(&self, a: &Piece, b: &Piece, moved_hull: &[DVec2], motion: Motion) -> bool {
-        // Only what is within reach of the other piece matters.
-        let (a_box, b_box) = (Box2::around(&a.hull), Box2::around(moved_hull));
+    /// The triangles of a piece that are within reach once placed, with the
+    /// boxes around them, from left to right.
+    fn near(
+        &self,
+        piece: &Piece,
+        reach: Box2,
+        place: impl Fn(DVec2) -> DVec2,
+    ) -> Vec<(Box2, Triangle)> {
         let mut near = Vec::new();
-        for (piece, reach, moves) in [(a, b_box, false), (b, a_box, true)] {
-            for &t in &piece.tris {
-                let mut flat = self.flat[t as usize];
-                if moves {
-                    flat = flat.map(|p| motion.apply(p));
-                }
-                let bounds = Box2::around(&flat);
-                if bounds.meets(&reach) {
-                    near.push((bounds, moves, flat));
-                }
+        for &t in &piece.tris {
+            let flat = self.flat[t as usize].map(&place);
+            let bounds = Box2::around(&flat);
+            if bounds.meets(&reach) {
+                near.push((bounds, flat));
             }
         }
-        // From left to right, each meets only those that start before it ends.
         near.sort_by(|s, t| s.0.lo.x.total_cmp(&t.0.lo.x));
-        near.iter().enumerate().any(|(i, (bounds, moves, s))| {
-            near[i + 1..]
+        near
+    }
+
+    /// Whether any triangles of `a` and the moved `b` lie over each other.
+    fn overlap(&self, a: &Piece, b: &Piece, moved_hull: &[DVec2], motion: Motion) -> bool {
+        let a_near = self.near(a, Box2::around(moved_hull), |p| p);
+        let b_near = self.near(b, Box2::around(&a.hull), |p| motion.apply(p));
+
+        let hits = |(bounds, s): &(Box2, Triangle), others: &[(Box2, Triangle)]| {
+            others
                 .iter()
-                .take_while(|other| other.0.lo.x < bounds.hi.x)
-                .filter(|other| other.1 != *moves && other.0.meets(bounds))
-                .any(|(_, _, t)| shared_area(*s, *t) > MAX_OVERLAP * area(*s).min(area(*t)))
-        })
+                .take_while(|(other, _)| other.lo.x < bounds.hi.x)
+                .filter(|(other, _)| other.meets(bounds))
+                .any(|(_, t)| shared_area(*s, *t) > MAX_OVERLAP * area(*s).min(area(*t)))
+        };
+        // From left to right through both, each meets only those of the other
+        // piece that start after it does and before it ends.
+        let (mut a_rest, mut b_rest) = (&a_near[..], &b_near[..]);
+        while let ([s, a_after @ ..], [t, b_after @ ..]) = (a_rest, b_rest) {
+            if s.0.lo.x <= t.0.lo.x {
+                if hits(s, b_rest) {
+                    return true;
+                }
+                a_rest = a_after;
+            } else {
+                if hits(t, a_rest) {
+                    return true;
+                }
+                b_rest = b_after;
+            }
+        }
+        false
     }
 
     /// Whether the two sides of a hinge lie on each other.

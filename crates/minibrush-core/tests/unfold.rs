@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::*;
-use minibrush_core::glam::{DVec2, Vec3, vec3};
+use minibrush_core::glam::{DVec2, EulerRot, Quat, Vec3, vec3};
 use minibrush_core::{Island, Model, Seams, SourceTri, auto_unfold, unfold};
 
 fn build(tris: Vec<SourceTri>) -> Model {
@@ -76,6 +76,41 @@ fn tank() -> Vec<SourceTri> {
 fn leaf() -> Vec<SourceTri> {
     let (a, b, c) = (Vec3::ZERO, vec3(1.0, 0.2, 0.3), vec3(0.4, 1.0, 0.1));
     vec![tri(a, b, c), tri(b, a, c)]
+}
+
+/// A flat disc of `n` triangles around its middle, which is raised by `height`.
+fn fan(n: u32, height: f32) -> Vec<SourceTri> {
+    let rim = |i: u32| {
+        let a = std::f32::consts::TAU * (i % n) as f32 / n as f32;
+        vec3(a.cos(), a.sin(), 0.0)
+    };
+    let middle = Vec3::Z * height;
+    (0..n).map(|i| tri(middle, rim(i), rim(i + 1))).collect()
+}
+
+/// A cone so shallow that it nearly closes when flat, with a thin triangle
+/// on its rim, beside where the gap is.
+fn shallow_cone() -> Vec<SourceTri> {
+    let mut tris = fan(6, 0.004);
+    let [_, from, to] = tris[5].pos;
+    tris.push(tri(to, from, from.lerp(to, 0.02) * 1.02));
+    tris
+}
+
+/// A flat face with an extra corner in the middle of its lower side, and a
+/// triangle below that. The third triangle fills the space along the side,
+/// which is nothing but rounding once the face is turned.
+fn face_with_a_sliver(turn: Quat) -> Vec<SourceTri> {
+    let p = |x: f32, y: f32| turn * vec3(x, y, 0.3);
+    let (a, b, c, d) = (p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0));
+    let (middle, below) = (p(0.4, 0.0), p(0.5, -1.0));
+    vec![
+        tri(a, b, c),
+        tri(a, c, d),
+        tri(a, middle, b),
+        tri(middle, a, below),
+        tri(b, middle, below),
+    ]
 }
 
 /// The first `count` triangles of a model, as if read from a file.
@@ -176,6 +211,7 @@ fn awkward_models() -> Vec<(String, Model)> {
         ("huge".into(), build(scaled(ball(6, 8), 1e30))),
         ("tiny".into(), build(scaled(ball(6, 8), 1e-30))),
         ("tank".into(), build(tank())),
+        ("shallow cone".into(), build(shallow_cone())),
         ("leaf".into(), build(leaf())),
         ("saddle".into(), build(saddle())),
         ("twisted band".into(), build(twisted_band())),
@@ -331,6 +367,31 @@ fn nothing_is_mirrored() {
             }
         }
     }
+}
+
+#[test]
+fn slivers_of_rounding_do_no_harm() {
+    let mut slivers = 0;
+    for i in 0..200 {
+        let [x, y, z] = [0.7, 1.1, 1.9].map(|step| i as f32 * step);
+        let m = build(face_with_a_sliver(Quat::from_euler(EulerRot::XYZ, x, y, z)));
+        // They can come out flat or mirrored themselves, but nothing else does.
+        slivers += !m.tris[2].degenerate as u32;
+        let none = Seams { cut: vec![] };
+        for (_, mut islands) in [auto_unfold(&m), unfold(&m, &none)] {
+            if m.tris[2].degenerate {
+                continue;
+            }
+            assert_eq!(islands.len(), 1, "{i}");
+            islands[0].tris.remove(2);
+            islands[0].corners.remove(2);
+            for k in 0..4 {
+                assert!(turn(corners(&islands[0], k)) > 0.1, "{i}");
+            }
+            check_no_overlaps("sliver", &islands);
+        }
+    }
+    assert!(slivers > 100, "only {slivers} count as sound");
 }
 
 #[test]
@@ -671,6 +732,7 @@ fn five_thousand_triangles_in_time() {
         ("hills", hills(50, 50, 0.3)),
         ("nearly flat hills", hills(50, 50, 0.003)),
         ("cylinder", cylinder(1250)),
+        ("fan", fan(5000, 0.0)),
         ("jumble", jumble(5000, 1)),
     ];
     for (name, tris) in shapes {
