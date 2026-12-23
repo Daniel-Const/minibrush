@@ -14,7 +14,7 @@ use std::fmt;
 
 use glam::{DVec2, UVec2, Vec2};
 
-use crate::unfold::{Box2, Links, area, height, shared_area};
+use crate::unfold::{Box2, Links, area, height, level, shared_area};
 use crate::{Island, Model};
 
 /// The sides that a texture can have. They are square.
@@ -217,10 +217,17 @@ impl Piece {
                 }
             }
         }
-        let way = main_direction(sides.iter().map(|s| {
+        let along_sides = sides.iter().map(|s| {
             let [a, b] = s.map(|p| points[p as usize]);
             b - a
-        }));
+        });
+        // Rows that are level on the model count too, as much as a side of a
+        // square that size. On an octagon the sides alone can't decide.
+        let level = island.tris.iter().zip(&island.corners).map(|(&t, c)| {
+            let flat = c.map(|p| points[p as usize]);
+            level(m, t as usize, flat) * (2.0 * area(flat)).max(0.0).sqrt()
+        });
+        let way = main_direction(along_sides.chain(level));
         for p in &mut points {
             *p = DVec2::new(way.x, -way.y).rotate(*p);
         }
@@ -441,10 +448,11 @@ impl Lines {
     }
 }
 
-/// The direction that the greatest length of sides runs along or across.
+/// The direction that the greatest length of these runs along or across.
 fn main_direction(sides: impl Iterator<Item = DVec2>) -> DVec2 {
     // All turned to between right and up, in order from right to up.
     let mut sides: Vec<DVec2> = sides
+        .filter(|&s| s != DVec2::ZERO)
         .map(|s| {
             let s = if s.x * s.y < 0.0 { s.perp() } else { s }.abs();
             if s.x == 0.0 { DVec2::new(s.y, 0.0) } else { s }

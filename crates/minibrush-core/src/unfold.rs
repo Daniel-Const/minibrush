@@ -5,10 +5,13 @@
 //! short and sharp ones. The two pieces at each are moved together and joined
 //! if they fit. Pieces are only ever turned and moved, so sizes stay true and
 //! nothing is mirrored.
+//!
+//! All pixels of a piece lie in the same rows. So two pieces that need rows in
+//! different directions are better off apart, see [`grain`].
 
 use std::mem;
 
-use glam::{DVec2, Vec2};
+use glam::{DVec2, DVec3, Vec2};
 
 use crate::Model;
 
@@ -28,6 +31,16 @@ const MIN_FILL: f64 = 0.5 - 1e-6;
 /// Folds up to this many degrees count as flat. They are joined first, however
 /// ragged the piece gets.
 const FLAT: u32 = 1;
+/// Over folds up to this many degrees, two sides look like one surface. Rows
+/// that carry on across it matter more there than those along its edges.
+const SMOOTH: u32 = 40;
+/// How strongly two grains must disagree to keep pieces apart. That goes from
+/// 0, where they are 22.5 degrees apart or have no clear direction, to 4. It is
+/// more than 0 so that noise never decides.
+const CROSSED: f64 = 0.1;
+/// Triangles with a height below this share of their longest side face
+/// anywhere, for rounding. The folds beside them mean nothing.
+const HAIRLINE: f64 = 1e-4;
 
 /// Which edges the surface is cut along.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +125,8 @@ struct Piece {
     area: f64,
     /// The convex outline, counter-clockwise.
     hull: Vec<DVec2>,
+    /// The sum of the [`grain`] of its triangles.
+    grain: DVec2,
 }
 
 /// An edge that could be joined.
@@ -148,6 +163,7 @@ impl<'a> Unfolding<'a> {
                     tris: vec![i as u32],
                     area: area(flat[i]),
                     hull: flat[i].to_vec(),
+                    grain: grain(m, i, flat[i]),
                 };
             }
             pieces.push(piece);
@@ -184,6 +200,13 @@ impl<'a> Unfolding<'a> {
         let [a, b] = [&self.pieces[still], &self.pieces[moved]];
         let moved_hull: Vec<DVec2> = b.hull.iter().map(|&p| motion.apply(p)).collect();
         let area = a.area + b.area;
+        let b_grain = turned_by_four(b.grain, motion.turn);
+        let has_fold = |(t, _): (u32, usize)| !is_hairline(self.flat[t as usize]);
+        let crossed = a.grain.dot(b_grain) < -CROSSED * a.area * b.area;
+        if compact && crossed && fold > SMOOTH && sides.into_iter().all(has_fold) {
+            return;
+        }
+        let grain = a.grain + b_grain;
         let hull = hull(a.hull.iter().chain(&moved_hull).copied().collect());
         if compact && fold > FLAT && area < MIN_FILL * smallest_rectangle(&hull) {
             return;
@@ -202,6 +225,7 @@ impl<'a> Unfolding<'a> {
         whole.tris.extend(gone.tris);
         whole.area = area;
         whole.hull = hull;
+        whole.grain = grain;
     }
 
     /// Where the edge that starts at corner `k` of a triangle is.
@@ -349,7 +373,7 @@ fn hinges(m: &Model, cut: &[bool]) -> Vec<Hinge> {
                 edge: i,
                 sides,
                 inside_face: edge.inside_face,
-                fold: edge.angle.to_degrees().round() as u32,
+                fold: degrees(edge.angle),
             };
             // From 2 when flat to 0 when folded right over, where only noise
             // would be left without a limit.
@@ -384,6 +408,61 @@ fn lay_flat(m: &Model, t: usize) -> Triangle {
     ]
 }
 
+/// The direction along a triangle that is level when Y is up, given where the
+/// triangle is laid flat. As long as the triangle is steep: 1 on a wall, and 0
+/// on a floor, where every direction is level.
+pub(crate) fn level(m: &Model, t: usize, flat: Triangle) -> DVec2 {
+    let normal = m.tris[t].normal.as_dvec3();
+    let [a, b] = [0, 1].map(|k| m.positions[m.tris[t].v[k] as usize].as_dvec3());
+    let along = (b - a).normalize_or_zero();
+    let way = DVec3::Y.cross(normal);
+    let way = DVec2::new(way.dot(along), way.dot(normal.cross(along)));
+    (flat[1] - flat[0]).normalize_or_zero().rotate(way)
+}
+
+/// Which way the pixel rows on a triangle should run, times its area.
+///
+/// Rows look best along edges, and level where the edges don't agree. On an
+/// octagon, half of the edges want rows that are 45 degrees off the others.
+///
+/// Rows and columns are the same here, so directions a quarter turn apart have
+/// to be one. That is what taking four times the angle does. Then those that
+/// agree add up, and those that are 45 degrees apart cancel out. So the grain
+/// of a piece is the sum of those of its triangles, and is short where they
+/// want different things.
+fn grain(m: &Model, t: usize, flat: Triangle) -> DVec2 {
+    let (mut sum, mut length) = (DVec2::ZERO, 0.0);
+    for k in 0..3 {
+        let edge = &m.edges[m.tri_edges[t][k] as usize];
+        // Nobody sees the lines within a flat surface.
+        if edge.inside_face || edge.tris.len() == 2 && degrees(edge.angle) <= FLAT {
+            continue;
+        }
+        let side = flat[(k + 1) % 3] - flat[k];
+        sum += times_four(side) * side.length();
+        length += side.length();
+    }
+    let edges = if length > 0.0 { sum / length } else { sum };
+    let level = level(m, t, flat);
+    area(flat) * (edges + times_four(level) * level.length())
+}
+
+/// The direction at four times the angle, with a length of one.
+fn times_four(way: DVec2) -> DVec2 {
+    let way = way.normalize_or_zero();
+    let twice = way.rotate(way);
+    twice.rotate(twice)
+}
+
+/// A grain, after what it belongs to was turned.
+fn turned_by_four(grain: DVec2, turn: DVec2) -> DVec2 {
+    times_four(turn).rotate(grain)
+}
+
+fn degrees(angle: f32) -> u32 {
+    angle.to_degrees().round() as u32
+}
+
 /// Positive when counter-clockwise.
 pub(crate) fn area([a, b, c]: Triangle) -> f64 {
     (b - a).perp_dot(c - a) / 2.0
@@ -391,9 +470,15 @@ pub(crate) fn area([a, b, c]: Triangle) -> f64 {
 
 /// The smallest of the three heights.
 pub(crate) fn height(t: Triangle) -> f64 {
-    let [a, b, c] = t;
-    let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
-    2.0 * area(t) / longest
+    2.0 * area(t) / longest(t)
+}
+
+fn longest([a, b, c]: Triangle) -> f64 {
+    a.distance(b).max(b.distance(c)).max(c.distance(a))
+}
+
+fn is_hairline(t: Triangle) -> bool {
+    height(t) < HAIRLINE * longest(t)
 }
 
 /// The area that two counter-clockwise triangles have in common.

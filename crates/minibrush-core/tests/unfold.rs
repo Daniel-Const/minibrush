@@ -443,6 +443,8 @@ fn few_pieces() {
     for scale in [0.001, 1.0, 10_000.0] {
         assert!(pieces(scaled(cube(), scale)) <= 2);
         assert!(pieces(scaled(cylinder(8), scale)) <= 3);
+        // The lines on its ends are not edges to follow.
+        assert_eq!(pieces(scaled(cylinder(4), scale)), 1);
         assert_eq!(pieces(scaled(open_grid(4, 4), scale)), 1);
     }
     assert_eq!(pieces(ribbon(1000, |_| 0.0)), 1);
@@ -573,7 +575,38 @@ fn snelly_has_few_pieces() {
         let pieces: Vec<i32> = parts.map(|(_, &pieces)| pieces).collect();
         assert_eq!(pieces, [1, 1], "of {size} triangles");
     }
-    assert!(islands.len() <= 25, "{} pieces", islands.len());
+    assert!(islands.len() <= 27, "{} pieces", islands.len());
+}
+
+/// A square wall, and a long strip on the ground that leaves it at 45 degrees.
+/// In one piece, either the wall or the strip would have diagonal rows.
+fn wall_and_slanted_strip() -> Vec<SourceTri> {
+    let p = |x: f32, y: f32, z: f32| vec3(x, y, z);
+    let (a, b) = (p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0));
+    let wall = quad(a, b, p(1.0, 1.0, 0.0), p(0.0, 1.0, 0.0));
+    let strip = quad(b, a, p(3.0, 0.0, 3.0), p(4.0, 0.0, 3.0));
+    wall.into_iter().chain(strip).collect()
+}
+
+#[test]
+fn faces_that_need_other_rows_are_cut_apart() {
+    for scale in [1e-30, 0.001, 1.0, 10_000.0, 1e30] {
+        let m = build(scaled(wall_and_slanted_strip(), scale));
+        assert_eq!(auto_unfold(&m).1.len(), 2, "at {scale}");
+        // Joining them is up to the user, though.
+        let none = Seams { cut: vec![] };
+        assert_eq!(unfold(&m, &none).1.len(), 1, "at {scale}");
+    }
+}
+
+#[test]
+fn size_changes_nothing() {
+    let m = snelly();
+    let seams = |scale: f32| auto_unfold(&build(scaled(sources(&m, m.tris.len()), scale))).0;
+    let as_it_is = seams(1.0);
+    for scale in [0.001, 0.37, 10_000.0] {
+        assert!(seams(scale) == as_it_is, "at {scale}");
+    }
 }
 
 #[test]

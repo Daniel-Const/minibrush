@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::*;
-use minibrush_core::glam::{DVec2, DVec3, EulerRot, Quat, Vec3, uvec2, vec2, vec3};
+use minibrush_core::glam::{DMat2, DVec2, DVec3, EulerRot, Quat, Vec3, uvec2, vec2, vec3};
 use minibrush_core::{Layout, Model, PixelSizes, SourceTri, auto_unfold, lay_out, pixel_sizes};
 
 fn build(tris: Vec<SourceTri>) -> Model {
@@ -227,15 +227,80 @@ fn straight_edges_follow_the_grid() {
         let counts = squares(&m, &l);
         if name.contains("Snelly") {
             // A corner stays off the grid where moving it would stretch a face
-            // too far, and a few squares are halfway round a bend.
-            let [on, off, turned] = counts;
-            assert!(off * 8 <= on && turned <= 3, "{name}: {counts:?}");
+            // too far.
+            let [_, off, turned] = counts;
+            assert!(off <= 1 && turned == 0, "{name}: {counts:?}");
         } else {
             assert_eq!(counts[1..], [0, 0], "{name}");
         }
         on_grid += counts[0];
     }
     assert!(on_grid > 100, "only {on_grid}");
+}
+
+/// How many degrees the pixel rows on a triangle are off `way`, which lies
+/// along it. Rows and columns are the same here, so this is at most 45.
+fn off_grid(m: &Model, l: &Layout, t: usize, way: DVec3) -> f64 {
+    let [a, b, c] = m.tris[t].v.map(|v| m.positions[v as usize].as_dvec3());
+    let [p, q, r] = l.uv[t].map(|p| p.as_dvec2());
+    let (s, t) = (b - a, c - a);
+    // `way` as a mix of two sides, and the same mix in the texture.
+    let mix = DMat2::from_cols_array(&[s.dot(s), s.dot(t), s.dot(t), t.dot(t)]).inverse()
+        * DVec2::new(s.dot(way), t.dot(way));
+    let there = ((q - p) * mix.x + (r - p) * mix.y).abs();
+    let turned = there.min_element().atan2(there.max_element());
+    turned.to_degrees()
+}
+
+#[test]
+fn rows_follow_the_ends_of_a_tube() {
+    for Case { name, m, l } in laid_out("tube", &build(cylinder(8))) {
+        for up in [1.0, -1.0] {
+            let rim = m.edges.iter().filter_map(|e| {
+                let is_end = |&&t: &&u32| m.tris[t as usize].normal.y * up > 0.5;
+                let ends: Vec<_> = e.tris.iter().filter(is_end).collect();
+                let [&t] = ends[..] else { return None };
+                let [a, b] = e.v.map(|v| m.positions[v as usize].as_dvec3());
+                Some(off_grid(&m, &l, t as usize, b - a))
+            });
+            // An octagon has sides every 45 degrees, so rows can only follow
+            // every other one.
+            let along = rim.filter(|&off| off <= 5.0).count();
+            assert_eq!(along, 4, "{name}");
+        }
+    }
+}
+
+/// The sides of the shell are octagons with a spiral on them. A stripe across
+/// one has to be straight, and look the same from the left and the right.
+#[test]
+fn rows_are_level_on_the_sides_of_the_shell() {
+    let m = snelly();
+    let part = |t: usize| m.faces[m.tris[t].face as usize].part as usize;
+    let mut tris = vec![0; m.part_count as usize];
+    for t in 0..m.tris.len() {
+        tris[part(t)] += 1;
+    }
+    let area = |t: usize| {
+        let [a, b, c] = m.tris[t].v.map(|v| m.positions[v as usize].as_dvec3());
+        (b - a).cross(c - a).length() / 2.0
+    };
+    for Case { name, m, l } in laid_out("Snelly", &m).into_iter().skip(1) {
+        for side in [1.0, -1.0] {
+            let (mut level, mut all) = (0.0, 0.0);
+            for t in real_tris(&m) {
+                let normal = m.tris[t].normal.as_dvec3();
+                // Parts have no names here, but only the shell has 152 triangles.
+                if tris[part(t)] == 152 && normal.x * side > 0.95 {
+                    all += area(t);
+                    if off_grid(&m, &l, t, DVec3::Y.cross(normal)) <= 10.0 {
+                        level += area(t);
+                    }
+                }
+            }
+            assert!(level > 0.95 * all, "{name}: {level:.2} of {all:.2}");
+        }
+    }
 }
 
 /// A sliver between a face and its neighbour, far too thin to see, can turn
