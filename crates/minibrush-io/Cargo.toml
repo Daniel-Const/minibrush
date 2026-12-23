@@ -1,0 +1,15 @@
+[package]
+name = "minibrush-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+minibrush-core = { path = "../minibrush-core" }
+png.workspace = true
+# Numbers must survive a save unchanged.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+zune-jpeg.workspace = true
+
+[lints]
+workspace = true
