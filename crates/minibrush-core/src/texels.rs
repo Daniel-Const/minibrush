@@ -17,7 +17,7 @@ use std::ops::{Range, RangeInclusive};
 use glam::{DVec2, DVec3, UVec2, Vec2, Vec3};
 
 use crate::unfold::{Box2, Links, area, height};
-use crate::{Layout, Model, Seams};
+use crate::{Layout, Model, Seams, Tri};
 
 /// No triangle, or no pixel.
 pub const NONE: u32 = u32::MAX;
@@ -34,9 +34,9 @@ const HAIR: f64 = 1.0 / 32.0;
 /// Pixels on both sides of a seam that share less than this, in pixels, look
 /// as if only their corners touch.
 const CORNER: f64 = 1.0 / 8.0;
-/// Each triangle on an edge is linked with this many after it. More than that
-/// on one edge is broken anyway, and still hangs together.
-const MOST_ON_EDGE: usize = 8;
+/// Each surface that touches others along an edge can be linked with this many
+/// of them. There are only more where the model is broken.
+const MOST_AT_EDGE: usize = 8;
 /// Edges this close are at the same place, as a share of the model's size.
 const SAME_PLACE: f64 = 1e-5;
 
@@ -87,7 +87,8 @@ pub struct Texels {
     pub bary: Vec<[f32; 3]>,
     /// Whether faces lie over the same pixel centre, so that some pixels show in
     /// several places. Overlaps too small to see don't count, and neither do
-    /// faces too small to have a pixel's centre.
+    /// faces too small to have a pixel's centre, or the two triangles of one
+    /// quad on the same pixels.
     pub shared: bool,
     /// The neighbours of all pixels, one pixel after the other.
     neighbours: Vec<u32>,
@@ -100,6 +101,11 @@ impl Texels {
     ///
     /// If two far apart places show the same pixel, it belongs to one of them,
     /// and has no neighbours around the other.
+    ///
+    /// Every pixel of a part can be reached from every other, except in two
+    /// cases. Surfaces that only meet back to back are kept apart, so the inside
+    /// of a closed box whose walls have two sides can't be reached from outside.
+    /// And triangles without any area may be all that holds a part together.
     pub fn build(m: &Model, seams: &Seams, l: &Layout) -> Texels {
         if l.size.min_element() == 0 {
             return Texels {
@@ -122,20 +128,23 @@ impl Texels {
 
         let mut steps = Steps::default();
         for (e, edge) in m.edges.iter().enumerate() {
-            let on_map = !seams.cut.get(e).copied().unwrap_or(true);
-            for (i, &a) in edge.tris.iter().enumerate() {
-                for &b in edge.tris[i + 1..].iter().take(MOST_ON_EDGE) {
-                    let sides = [a, b].map(|t| map.side(m, t, edge.v));
-                    map.step_along(sides, on_map, &mut steps);
-                }
+            if let [a, b] = edge.tris[..] {
+                let on_map = !seams.cut.get(e).copied().unwrap_or(true);
+                let kind = if on_map { Kind::OnMap } else { Kind::Seam };
+                let sides = [a, b].map(|t| map.side(m, t, edge.v));
+                map.step_along(sides, kind, &mut steps);
             }
         }
         for sides in across_flat_triangles(m, &map) {
-            map.step_along(sides, false, &mut steps);
+            map.step_along(sides, Kind::Seam, &mut steps);
+        }
+        for sides in touching(m, &map) {
+            map.step_along(sides, Kind::Spare, &mut steps);
         }
 
         let showing = Showing::new(&tri, steps.inside, m.tris.len());
-        let links = links(&map, &showing, steps.over);
+        let hidden = hidden_steps(m, seams, &tri, &showing, &steps.over);
+        let links = links(&map, &showing, steps.over, hidden);
         let (starts, neighbours) = by_pixel(&links, tri.len());
         Texels {
             size: l.size,
@@ -404,8 +413,16 @@ struct Over {
     tris: [u32; 2],
     /// How much of a side they share, in pixels.
     length: f64,
-    /// Whether the surface carries on across this edge on the map.
-    on_map: bool,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// The surface carries on here on the map too.
+    OnMap,
+    Seam,
+    /// Two surfaces only touch here. This only counts if there is no other way.
+    Spare,
 }
 
 /// A layout, ready to be looked at pixel by pixel.
@@ -417,7 +434,7 @@ struct Map {
 
 impl Map {
     fn new(m: &Model, l: &Layout) -> Map {
-        let place = |(t, &uv): (&crate::Tri, &[Vec2; 3])| {
+        let place = |(t, &uv): (&Tri, &[Vec2; 3])| {
             (!t.degenerate).then(|| Placed {
                 uv: uv.map(|p| p.as_dvec2()),
                 area: PixelArea::new(uv, l.size),
@@ -507,7 +524,7 @@ impl Map {
 
     /// Goes along an edge on both sides at once and notes which pixels meet.
     /// It stops once between any two lines of the grid, so it can't miss any.
-    fn step_along(&self, sides: [Side; 2], on_map: bool, steps: &mut Steps) {
+    fn step_along(&self, sides: [Side; 2], kind: Kind, steps: &mut Steps) {
         let mut cuts = mem::take(&mut steps.cuts);
         cuts.clear();
         cuts.extend([0.0, 1.0]);
@@ -534,7 +551,9 @@ impl Map {
                 self.index(pixel.x, pixel.y) as u32
             });
             let [t, u] = tris;
-            if p == q {
+            if p == q && kind == Kind::Spare {
+                continue;
+            } else if p == q {
                 steps.inside.extend([(p, [t, u]), (p, [u, t])]);
             } else {
                 let (px, tris) = if p < q {
@@ -546,7 +565,7 @@ impl Map {
                     px,
                     tris,
                     length: (s[1] - s[0]) * long,
-                    on_map,
+                    kind,
                 });
             }
         }
@@ -559,20 +578,24 @@ impl Map {
 /// ones. Nobody can see them, so paint has to cross.
 fn across_flat_triangles(m: &Model, map: &Map) -> Vec<[Side; 2]> {
     let mut groups = Links::new(m.edges.len());
-    let mut beside = Vec::new();
+    let mut flat = vec![false; m.edges.len()];
     for (tri, edges) in m.tris.iter().zip(&m.tri_edges) {
         if tri.degenerate {
             let [a, b, c] = edges.map(|e| e as usize);
             groups.link(a, b);
             groups.link(b, c);
-            beside.extend([a, b, c]);
+            for e in [a, b, c] {
+                flat[e] = true;
+            }
         }
     }
-    beside.sort_unstable();
-    beside.dedup();
-    beside.retain(|&e| !m.edges[e].tris.is_empty());
-    let mut beside: Vec<(usize, usize)> =
-        beside.into_iter().map(|e| (groups.first(e), e)).collect();
+    let mut beside = Vec::new();
+    for (e, edge) in m.edges.iter().enumerate() {
+        let place = edge.place as usize;
+        if flat[place] && !edge.tris.is_empty() {
+            beside.push((groups.first(place), e));
+        }
+    }
     beside.sort_unstable();
 
     let near = SAME_PLACE * m.bounds.0.as_dvec3().distance(m.bounds.1.as_dvec3());
@@ -581,11 +604,14 @@ fn across_flat_triangles(m: &Model, map: &Map) -> Vec<[Side; 2]> {
     for group in beside.chunk_by(|a, b| a.0 == b.0) {
         for (i, &(_, e)) in group.iter().enumerate() {
             for &(_, f) in &group[i + 1..] {
+                if m.edges[e].place == m.edges[f].place {
+                    continue;
+                }
                 let Some([on_e, on_f]) = overlap(line(e), line(f), near) else {
                     continue;
                 };
-                for &t in m.edges[e].tris.iter().take(MOST_ON_EDGE) {
-                    for &u in m.edges[f].tris.iter().take(MOST_ON_EDGE) {
+                for &t in &m.edges[e].tris {
+                    for &u in &m.edges[f].tris {
                         let part = |t, e: usize, on: [f64; 2]| {
                             let Side { tri, ends: [a, b] } = map.side(m, t, m.edges[e].v);
                             Side {
@@ -596,6 +622,44 @@ fn across_flat_triangles(m: &Model, map: &Map) -> Vec<[Side; 2]> {
                         pairs.push([part(t, e, on_e), part(u, f, on_f)]);
                     }
                 }
+            }
+        }
+    }
+    pairs
+}
+
+/// Surfaces that touch along an edge but don't go on into each other, like the
+/// half of a floor behind a wall and the other half. Never the front and the
+/// back of one sheet.
+fn touching(m: &Model, map: &Map) -> Vec<[Side; 2]> {
+    let mut busy: Vec<[u32; 2]> = Vec::new();
+    for (e, edge) in m.edges.iter().enumerate() {
+        if edge.place as usize != e {
+            busy.extend([[edge.place; 2], [edge.place, e as u32]]);
+        }
+    }
+    busy.sort_unstable();
+    busy.dedup();
+
+    let mut pairs = Vec::new();
+    for group in busy.chunk_by(|a, b| a[0] == b[0]) {
+        let v = m.edges[group[0][0] as usize].v;
+        let on = |i: usize| &m.edges[group[i][1] as usize].tris;
+        let back_to_back = |s: u32, t: u32| {
+            let [s, t] = [s, t].map(|t| &m.tris[t as usize]);
+            let way = |t: &Tri| (0..3).any(|k| [t.v[k], t.v[(k + 1) % 3]] == v);
+            way(s) != way(t) && s.normal.dot(t.normal) < -0.5
+        };
+        let has_back = |s: u32, on: &[u32]| on.iter().any(|&t| back_to_back(s, t));
+        for i in 0..group.len() {
+            for j in (i + 1..group.len()).take(MOST_AT_EDGE) {
+                let (a, b) = (on(i), on(j));
+                if a.iter().all(|&s| has_back(s, b)) && b.iter().all(|&t| has_back(t, a)) {
+                    continue;
+                }
+                let both = a.iter().flat_map(|&s| b.iter().map(move |&t| [s, t]));
+                let both = both.filter(|&[s, t]| !back_to_back(s, t));
+                pairs.extend(both.map(|pair| pair.map(|t| map.side(m, t, v))));
             }
         }
     }
@@ -670,6 +734,11 @@ impl Showing {
         &self.tris[from..to]
     }
 
+    /// Whether both triangles of a step show in their pixels.
+    fn both(&self, o: &Over) -> bool {
+        (0..2).all(|i| self.of(o.px[i]).binary_search(&o.tris[i]).is_ok())
+    }
+
     /// Whether one triangle shows in both pixels.
     fn meet(&self, px: u32, other: u32) -> bool {
         let (mut a, mut b) = (self.of(px), self.of(other));
@@ -684,8 +753,45 @@ impl Showing {
     }
 }
 
+/// Where the map goes on from one pixel to another, but only by way of triangles
+/// that don't show there. That is so where many thin ones fold back and forth
+/// over the side of a pixel. Only for owners on the same piece of the map.
+fn hidden_steps(
+    m: &Model,
+    seams: &Seams,
+    owner: &[u32],
+    showing: &Showing,
+    over: &[Over],
+) -> Vec<[u32; 2]> {
+    let owners = |o: &Over| o.px.map(|px| owner[px as usize]);
+    let hides = |o: &&Over| o.kind == Kind::OnMap && !owners(o).contains(&NONE) && !showing.both(o);
+    let mut hidden: Vec<&Over> = over.iter().filter(hides).collect();
+    if hidden.is_empty() {
+        return vec![];
+    }
+    let mut pieces = Links::new(m.tris.len());
+    for (edge, _) in m.edges.iter().zip(&seams.cut).filter(|(_, cut)| !**cut) {
+        if let [s, t] = edge.tris[..] {
+            pieces.link(s as usize, t as usize);
+        }
+    }
+    hidden.retain(|o| {
+        let [s, t] = owners(o).map(|t| pieces.first(t as usize));
+        s == t && s == pieces.first(o.tris[0] as usize)
+    });
+    let mut hidden: Vec<_> = hidden.into_iter().map(|o| o.px).collect();
+    hidden.sort_unstable();
+    hidden.dedup();
+    hidden
+}
+
 /// All pairs of neighbours, the lower one first, in ascending order.
-fn links(map: &Map, showing: &Showing, mut over: Vec<Over>) -> Vec<[u32; 2]> {
+fn links(
+    map: &Map,
+    showing: &Showing,
+    mut over: Vec<Over>,
+    hidden: Vec<[u32; 2]>,
+) -> Vec<[u32; 2]> {
     let mut links = Vec::new();
     let size = map.size;
     for px in 0..size.element_product() {
@@ -700,26 +806,30 @@ fn links(map: &Map, showing: &Showing, mut over: Vec<Over>) -> Vec<[u32; 2]> {
         }
     }
 
-    over.retain(|o| (0..2).all(|i| showing.of(o.px[i]).binary_search(&o.tris[i]).is_ok()));
+    over.retain(|o| showing.both(o));
     over.sort_by_key(|o| o.px);
     let mut corners = Vec::new();
     for same in over.chunk_by(|a, b| a.px == b.px) {
-        let length: f64 = same.iter().map(|o| o.length).sum();
-        if length >= CORNER || same.iter().any(|o| o.on_map) {
+        // Surfaces that only touch come last, with a length of 0.
+        let counts = same.iter().filter(|o| o.kind != Kind::Spare);
+        let length: f64 = counts.map(|o| o.length).sum();
+        if same.iter().any(|o| o.kind == Kind::OnMap) || length >= CORNER {
             links.push(same[0].px);
         } else {
             corners.push((length, same[0].px));
         }
     }
     // Sometimes only a corner holds two parts together, or an edge that is
-    // tiny. Then it has to do.
-    if !corners.is_empty() {
+    // tiny, or one where surfaces touch, or triangles too thin to see. Then it
+    // has to do. As there is just one such link between them, paint can't use
+    // it to get around a line.
+    if !corners.is_empty() || !hidden.is_empty() {
         let mut groups = Links::new(size.element_product() as usize);
         for link in &links {
             groups.link(link[0] as usize, link[1] as usize);
         }
         corners.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (_, link) in corners {
+        for link in corners.into_iter().map(|(_, link)| link).chain(hidden) {
             let [a, b] = link.map(|px| px as usize);
             if groups.first(a) != groups.first(b) {
                 groups.link(a, b);

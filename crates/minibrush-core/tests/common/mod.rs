@@ -101,6 +101,73 @@ pub fn open_grid(w: u32, h: u32) -> Vec<SourceTri> {
     tris
 }
 
+/// Where a spot on a flat sheet goes.
+pub type Bend = fn(f32, f32) -> Vec3;
+
+/// Ways to bend a sheet that is one unit wide: flat, rolled up, and
+/// two ways in which no cell is flat.
+pub fn bends() -> [(&'static str, Bend); 4] {
+    [
+        ("flat", |x, y| vec3(x, y, 0.0)),
+        ("rolled", |x, y| {
+            let (sin, cos) = (x * 2.5).sin_cos();
+            vec3(sin * 0.4, y, cos * 0.4)
+        }),
+        ("twisted", |x, y| {
+            let (sin, cos) = (y * 1.5).sin_cos();
+            let x = x - 0.5;
+            vec3(x * cos, y, x * sin + 0.15 * (x * 9.0).sin())
+        }),
+        ("crumpled", |x, y| {
+            vec3(
+                x,
+                y,
+                0.17 * ((x * 8.0).round() * 1.7 + (y * 8.0).round() * 2.9).sin(),
+            )
+        }),
+    ]
+}
+
+/// Which way the quads of the back of a sheet are split.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Back {
+    /// Each triangle has one of the front right behind it.
+    Same,
+    /// Along the other diagonal.
+    Other,
+}
+
+/// One side of a sheet of `n` by `n` cells, or the other.
+pub fn sheet(n: u32, bend: Bend, back: Option<Back>) -> Vec<SourceTri> {
+    let p = |x: u32, y: u32| bend(x as f32 / n as f32, y as f32 / n as f32);
+    let mut tris = Vec::new();
+    for y in 0..n {
+        for x in 0..n {
+            let [a, b, c, d] = [p(x, y), p(x + 1, y), p(x + 1, y + 1), p(x, y + 1)];
+            tris.extend(match back {
+                None => quad(a, b, c, d),
+                Some(Back::Same) => quad(a, d, c, b),
+                Some(Back::Other) => quad(b, a, d, c),
+            });
+        }
+    }
+    tris
+}
+
+/// Sheets of 4 by 4 cells with a front and a back, like capes and leaves. The
+/// front has the first 32 triangles, unless they take turns.
+pub fn double_sided() -> Vec<(String, Vec<SourceTri>)> {
+    let mut out = Vec::new();
+    for (name, bend) in bends() {
+        for back in [Back::Same, Back::Other] {
+            let mut tris = sheet(4, bend, None);
+            tris.extend(sheet(4, bend, Some(back)));
+            out.push((format!("{name}, back {back:?}"), tris));
+        }
+    }
+    out
+}
+
 /// Broken input: a zero-area triangle (0), a doubled triangle (1 and 2), and
 /// three triangles on one edge (3, 4 and 5).
 pub fn messy() -> Vec<SourceTri> {

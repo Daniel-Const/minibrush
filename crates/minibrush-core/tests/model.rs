@@ -3,8 +3,8 @@ mod common;
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use common::*;
-use minibrush_core::glam::{Mat4, Vec3, vec3};
-use minibrush_core::{MeshCopy, Model, SourceTri};
+use minibrush_core::glam::{EulerRot, Mat4, Quat, Vec3, vec3};
+use minibrush_core::{MeshCopy, Model, SourceTri, auto_unfold};
 
 fn build(tris: Vec<SourceTri>) -> Model {
     Model::build(tris, vec![])
@@ -192,12 +192,236 @@ fn messy_input_is_safe() {
         assert_eq!(m.edges[e as usize].tris, [1, 2]);
         assert_eq!(m.edges[e as usize].angle, PI);
     }
-    // Triangles 3, 4 and 5 share the edge from the origin to X. The zero-area
-    // triangle 0 lies on it too, but is not listed.
+    // Triangles 3, 4 and 5 meet between the origin and X. The first two are
+    // one flat surface, seen from the front. The zero-area triangle 0 lies
+    // there too, but is not listed.
     let busy = &m.edges[m.tri_edges[3][0] as usize];
     assert!(m.tri_edges[0].contains(&m.tri_edges[3][0]));
-    assert_eq!(busy.tris, [3, 4, 5]);
-    assert_eq!((busy.angle, busy.inside_face), (PI, false));
+    assert_eq!(busy.tris, [3, 4]);
+    assert_eq!((busy.angle, busy.inside_face), (0.0, false));
+    let alone = &m.edges[m.tri_edges[5][0] as usize];
+    assert_eq!((&alone.tris[..], alone.angle), (&[5][..], PI));
+    assert_eq!(alone.place, busy.place);
+}
+
+/// The groups of triangles that are joined between two spots, as sources.
+fn joined_at(m: &Model, a: Vec3, b: Vec3) -> Vec<Vec<u32>> {
+    let here = |e: &&minibrush_core::Edge| {
+        let [p, q] = e.v.map(|v| m.positions[v as usize]);
+        let same = |p: Vec3, q: Vec3| p.distance(q) < 1e-3 * a.distance(b);
+        same(p, a) && same(q, b) || same(p, b) && same(q, a)
+    };
+    let mut groups: Vec<_> = m
+        .edges
+        .iter()
+        .filter(here)
+        .map(|e| e.tris.clone())
+        .collect();
+    groups.sort();
+    groups
+}
+
+/// Every way to turn and size a model that is tried here.
+fn placed(tris: &[SourceTri]) -> Vec<(f32, Quat, Model)> {
+    let mut out = Vec::new();
+    for size in [0.001, 1.0, 10_000.0] {
+        for i in 0..8 {
+            let [x, y, z] = [0.7, 1.1, 1.9].map(|step| i as f32 * step);
+            let turn = Quat::from_euler(EulerRot::XYZ, x, y, z);
+            let mut tris = tris.to_vec();
+            for t in &mut tris {
+                t.pos = t.pos.map(|p| turn * p * size);
+            }
+            out.push((size, turn, build(tris)));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_front_and_the_back_of_a_sheet_are_two_surfaces() {
+    for (name, tris) in double_sided() {
+        // Also with the front last, and with both taking turns.
+        let (front, back) = tris.split_at(32);
+        let turns = (0..32).flat_map(|i| [front[i], back[i]]).collect();
+        let orders = [
+            (tris.clone(), (0..64).map(|i| i < 32).collect::<Vec<_>>()),
+            ([back, front].concat(), (0..64).map(|i| i >= 32).collect()),
+            (turns, (0..64).map(|i| i % 2 == 0).collect()),
+        ];
+        for (tris, is_front) in orders {
+            for (size, _, m) in placed(&tris) {
+                assert_eq!(m.part_count, 1);
+                let mut rim = 0;
+                for e in &m.edges {
+                    let [s, t] = e.tris[..] else {
+                        panic!("{name} at {size}: {e:?}");
+                    };
+                    let both = is_front[s as usize] != is_front[t as usize];
+                    rim += both as u32;
+                    // Neither side folds that far anywhere but at the rim.
+                    assert!(both || e.angle < 2.0, "{name} at {size}: {e:?}");
+                }
+                assert_eq!(rim, 16, "{name} at {size}");
+                if name.starts_with("flat") || name.starts_with("rolled") {
+                    assert_eq!(m.faces.len(), 32, "{name} at {size}");
+                    assert!(m.faces.iter().all(|f| f.corners.len() == 4));
+                }
+            }
+        }
+    }
+}
+
+/// Meshes that were made apart, with corners at nearly the same place.
+#[test]
+fn sheets_that_weld_are_a_front_and_a_back() {
+    let (_, bend) = bends()[1];
+    for back in [Back::Same, Back::Other] {
+        let mut tris = sheet(4, bend, None);
+        for mut t in sheet(4, bend, Some(back)) {
+            t.surface = 1;
+            t.pos = t.pos.map(|p| p + Vec3::splat(1e-7));
+            tris.push(t);
+        }
+        let m = build(tris);
+        assert_eq!((m.faces.len(), m.part_count), (32, 1), "{back:?}");
+        // They only meet at the rim.
+        let mut rim = 0;
+        for e in &m.edges {
+            let [s, t] = e.tris[..] else {
+                panic!("{back:?}: {e:?}");
+            };
+            rim += (m.tris[s as usize].surface != m.tris[t as usize].surface) as u32;
+        }
+        assert_eq!(rim, 16, "{back:?}");
+        assert!(auto_unfold(&m).1.len() <= 2, "{back:?}");
+    }
+}
+
+#[test]
+fn busy_edges_join_what_is_next_to_each_other_from_outside() {
+    let p = |x: f32, y: f32, z: f32| vec3(x, y, z);
+    let (o, x) = (Vec3::ZERO, Vec3::X);
+    // Triangles on the edge from 0 to X, at some angle around it. They face the
+    // way the angle grows, or the other way.
+    let at = |degrees: f32, forward: bool| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let out = p(0.4, cos, sin);
+        if forward {
+            tri(o, x, out)
+        } else {
+            tri(x, o, out)
+        }
+    };
+    type Groups = &'static [&'static [u32]];
+    let cases: [(&str, Vec<SourceTri>, Groups); 12] = [
+        // A floor, with a wall on it that faces its first half.
+        (
+            "wall",
+            vec![at(0., true), at(180., false), at(90., false)],
+            &[&[0, 2], &[1]],
+        ),
+        (
+            "wall with a back",
+            vec![at(0., true), at(180., false), at(90., false), at(90., true)],
+            &[&[0, 2], &[1, 3]],
+        ),
+        // The inside of a box is between 0 and 90, and that of another between
+        // 180 and 270.
+        (
+            "two boxes",
+            vec![
+                at(0., false),
+                at(90., true),
+                at(180., false),
+                at(270., true),
+            ],
+            &[&[0, 3], &[1, 2]],
+        ),
+        // The same, with only a narrow gap between them on one side.
+        (
+            "two close boxes",
+            vec![
+                at(0., false),
+                at(90., true),
+                at(110., false),
+                at(200., true),
+            ],
+            &[&[0, 3], &[1, 2]],
+        ),
+        // The wall is inside of something solid, so nobody sees it.
+        (
+            "wall inside",
+            vec![at(0., false), at(180., true), at(90., true), at(90., false)],
+            &[&[0, 1], &[2], &[3]],
+        ),
+        (
+            "sharp, and a wall inside",
+            vec![at(0., false), at(40., true), at(20., true), at(20., false)],
+            &[&[0, 1], &[2], &[3]],
+        ),
+        (
+            "three pages",
+            vec![at(0., true), at(120., true), at(240., true)],
+            &[&[0], &[1], &[2]],
+        ),
+        (
+            "five",
+            vec![
+                at(0., true),
+                at(70., false),
+                at(140., true),
+                at(210., false),
+                at(300., false),
+            ],
+            &[&[0, 1], &[2, 3], &[4]],
+        ),
+        // Doubled, each copy keeps to itself.
+        (
+            "doubled",
+            vec![at(0., true), at(180., false), at(0., true), at(180., false)],
+            &[&[0, 1], &[2, 3]],
+        ),
+        // One copy is a hair off, on the other side of where turning starts.
+        (
+            "nearly doubled",
+            vec![
+                at(0., true),
+                at(180., false),
+                at(-0.01, true),
+                at(180., false),
+            ],
+            &[&[0, 1], &[2, 3]],
+        ),
+        // A sheet with a sharp fold, whose back is split along other diagonals.
+        (
+            "far from its back",
+            vec![
+                at(0., true),
+                at(64., false),
+                at(243., true),
+                at(243., false),
+            ],
+            &[&[0, 3], &[1, 2]],
+        ),
+        (
+            "crossed leaves",
+            (0..4)
+                .flat_map(|i| [at(i as f32 * 90., true), at(i as f32 * 90., false)])
+                .collect(),
+            &[&[0, 3], &[1, 6], &[2, 5], &[4, 7]],
+        ),
+    ];
+    for (name, tris, want) in cases {
+        for (size, turn, m) in placed(&tris) {
+            let got = joined_at(&m, Vec3::ZERO, turn * x * size);
+            assert_eq!(got, want, "{name} at {size}, {turn}");
+            assert_eq!(m.part_count, 1);
+            for (t, edges) in m.tri_edges.iter().enumerate() {
+                assert!(m.edges[edges[0] as usize].tris.contains(&(t as u32)));
+            }
+        }
+    }
 }
 
 #[test]

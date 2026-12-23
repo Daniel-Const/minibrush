@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use minibrush_core::glam::{DVec2, UVec2, Vec2, Vec3, dvec2, uvec2, vec2, vec3};
 use minibrush_core::texels::NONE;
-use minibrush_core::{Layout, Model, Seams, Texels, auto_unfold, lay_out, pixel_sizes};
+use minibrush_core::{Layout, Model, Seams, SourceTri, Texels, auto_unfold, lay_out, pixel_sizes};
 
 /// Weights of 20 spots on a triangle: its corners, spots on its sides, and
 /// some inside, down to a hair from the edge.
@@ -508,26 +508,189 @@ fn stacked_halves_can_be_walked() {
     assert!(owned(&t).all(|px| t.tri[px as usize] < 2));
 }
 
+/// Capes, leaves and wings have a front and a back. A closed line on the front
+/// keeps paint inside it, and off the back.
 #[test]
-fn every_triangle_on_an_edge_is_next_to_the_others() {
-    let size = vec2(4.0, 2.0);
-    let (a, b) = (vec3(0.0, 0.0, 0.0), vec3(4.0, 0.0, 0.0));
-    let mut tris = Vec::new();
-    for i in 0..4 {
-        let turn = i as f32 * 1.3;
-        let up = vec3(0.0, turn.cos(), turn.sin()) * 2.0;
-        let y = i as f32 * 2.0;
-        let uv = |x: f32, down: f32| vec2(x, y + down);
-        tris.push(([a, b, b + up], [uv(0., 2.), uv(4., 2.), uv(4., 0.)]));
-        tris.push(([a, b + up, a + up], [uv(0., 2.), uv(4., 0.), uv(0., 0.)]));
+fn a_ring_on_a_sheet_with_a_back_stops_a_flood() {
+    let mut filled = 0;
+    for (name, tris) in double_sided() {
+        // The same sheet lying flat, to tell what is inside.
+        let flat = build(sheet(4, bends()[0].1, None));
+        let middle = vec3(0.5, 0.5, 0.0);
+        for case in at_every_step(&name, &build(tris)) {
+            let t = texels(&case);
+            for radius in [0.2, 0.3, 0.4] {
+                let mut line = vec![false; t.tri.len()];
+                let mut inside = vec![false; t.tri.len()];
+                for tri in 0..32 {
+                    let [a, b, c] = flat.tris[tri].v.map(|v| flat.positions[v as usize]);
+                    let whole = (b - a).cross(c - a).z;
+                    for i in 0..4000 {
+                        let turn = i as f32 / 4000.0 * std::f32::consts::TAU;
+                        let p = middle + vec3(turn.cos(), turn.sin(), 0.0) * radius;
+                        let v = (p - a).cross(c - a).z / whole;
+                        let w = (b - a).cross(p - a).z / whole;
+                        if v >= 0.0 && w >= 0.0 && v + w <= 1.0 {
+                            let px = t.at(&case.l, tri as u32, [1.0 - v - w, v, w]);
+                            line[px as usize] = true;
+                        }
+                    }
+                }
+                for px in owned(&t) {
+                    let tri = t.tri[px as usize] as usize;
+                    if tri < 32 {
+                        let corners = flat.tris[tri].v.map(|v| flat.positions[v as usize]);
+                        let p: Vec3 = (0..3).map(|k| corners[k] * t.bary[px as usize][k]).sum();
+                        inside[px as usize] = p.distance(middle) < radius;
+                    }
+                }
+                let free = |px: u32| !line[px as usize];
+                let starts = owned(&t).filter(|&px| free(px) && inside[px as usize]);
+                for start in starts.step_by(50) {
+                    let reached = flood(&t, start, free);
+                    filled += reached.len();
+                    let out = reached.iter().find(|&&px| !inside[px as usize]);
+                    assert_eq!(out, None, "{}, ring of {radius}", case.name);
+                }
+            }
+        }
     }
-    let (m, seams, l) = kept(uvec2(size.x as u32, 8), &tris);
-    let t = Texels::build(&m, &seams, &l);
-    for x in 0..4 {
-        let row = [1, 3, 5, 7].map(|y| y * 4 + x);
-        for px in row {
-            for other in row.into_iter().filter(|&other| other != px) {
-                assert!(t.neighbours(px).contains(&other), "{px} and {other}");
+    assert!(filled > 10_000, "only {filled}");
+}
+
+/// Nothing leads around a rim here, so a link would be a hole in the wall.
+#[test]
+fn walls_with_two_sides_keep_paint_out_of_a_closed_box() {
+    let mut tris = cube();
+    tris.extend(cube().iter().map(|t| tri(t.pos[0], t.pos[2], t.pos[1])));
+    for case in at_every_step("box", &build(tris)) {
+        let t = texels(&case);
+        let outside = |px: u32| t.tri[px as usize] < 12;
+        let all: BTreeSet<u32> = owned(&t).filter(|&px| outside(px)).collect();
+        let reached = flood(&t, *all.first().unwrap(), |_| true);
+        assert!(reached == all, "{}", case.name);
+    }
+}
+
+/// A strip far thinner than a pixel, whose triangles fold back and forth over
+/// the sides of pixels.
+#[test]
+fn thin_strips_with_a_back_can_be_walked() {
+    let up = Vec3::Y * 1.1;
+    let (mut here, mut angle) = (Vec3::ZERO, 0.0f32);
+    let (mut tris, mut back) = (Vec::new(), Vec::new());
+    for i in 0..202 {
+        let next = here + vec3(angle.cos(), 0.0, angle.sin());
+        tris.extend(quad(here, next, next + up, here + up));
+        back.extend(quad(next, here, here + up, next + up));
+        here = next;
+        angle += (i % 7) as f32 * 0.2 - 0.6;
+    }
+    tris.extend(back);
+    // In no order, so that front and back get mixed on the map.
+    let tris = (0..808).map(|i| tris[i * 211 % 808]).collect();
+    for case in at_every_step("strip", &build(tris)) {
+        let t = texels(&case);
+        let all: BTreeSet<u32> = owned(&t).collect();
+        let reached = flood(&t, *all.first().unwrap(), |_| true);
+        assert!(reached == all, "{}", case.name);
+    }
+}
+
+/// Four sheets that meet like the lines of an X. The first two are one surface
+/// and the others are another, and these two only touch.
+fn touching() -> Vec<SourceTri> {
+    let (o, x) = (Vec3::ZERO, Vec3::X);
+    let mut tris = Vec::new();
+    for (i, [a, b]) in [[o, x], [x, o], [o, x], [x, o]].into_iter().enumerate() {
+        let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_2).sin_cos();
+        let out = vec3(0.0, cos, sin);
+        tris.extend(quad(a, b, b + out, a + out));
+    }
+    tris
+}
+
+/// With more than one, paint could get around a line on one surface by way of
+/// the other.
+#[test]
+fn surfaces_that_touch_have_one_link() {
+    for case in at_every_step("touching", &build(touching())) {
+        let t = texels(&case);
+        let first = |px: u32| t.tri[px as usize] < 4;
+        let to_other = |px: u32| {
+            t.neighbours(px)
+                .iter()
+                .filter(|&&other| !first(other))
+                .count()
+        };
+        let links: usize = owned(&t).filter(|&px| first(px)).map(to_other).sum();
+        assert_eq!(links, 1, "{}", case.name);
+    }
+}
+
+/// Busy edges still hang together, so that a part can be walked in full.
+#[test]
+fn parts_with_busy_edges_can_be_walked() {
+    let mut shapes = double_sided();
+    let moved = |tris: Vec<SourceTri>, by: Vec3| -> Vec<SourceTri> {
+        let mut tris = tris;
+        for t in &mut tris {
+            t.pos = t.pos.map(|p| p + by);
+        }
+        tris
+    };
+    let two = [cube(), moved(cube(), vec3(1.0, 1.0, 0.0))].concat();
+    shapes.push(("two boxes on one edge".into(), two));
+    // On the line in the middle of a floor.
+    let up = |x: f32, y: f32| vec3(0.5, x, y);
+    for sides in 1..4 {
+        let mut tris = open_grid(4, 4);
+        for i in 0..4 {
+            let (from, to) = (i as f32 / 4.0, (i + 1) as f32 / 4.0);
+            let [a, b, c, d] = [up(from, 0.0), up(to, 0.0), up(to, 1.0), up(from, 1.0)];
+            if sides & 1 > 0 {
+                tris.extend(quad(a, b, c, d));
+            }
+            if sides & 2 > 0 {
+                tris.extend(quad(b, a, d, c));
+            }
+        }
+        shapes.push((format!("wall on a floor, sides {sides}"), tris));
+    }
+    shapes.push(("two surfaces that touch".into(), touching()));
+    // A wall inside a box that nobody can see.
+    let mut tris = [cube(), moved(cube(), Vec3::X)].concat();
+    tris.retain(|t| !t.pos.iter().all(|p| p.x == 1.0));
+    let inside = |y: f32, z: f32| vec3(1.0, y, z);
+    let [a, b, c, d] = [
+        inside(0., 0.),
+        inside(1., 0.),
+        inside(1., 1.),
+        inside(0., 1.),
+    ];
+    tris.extend(quad(a, b, c, d));
+    tris.extend(quad(d, c, b, a));
+    shapes.push(("wall inside a box".into(), tris));
+    for count in [3, 5] {
+        let page = |i: u32| {
+            let (sin, cos) = (i as f32 * 1.1).sin_cos();
+            tri(Vec3::ZERO, Vec3::X, vec3(0.3, cos, sin))
+        };
+        shapes.push((format!("{count} pages"), (0..count).map(page).collect()));
+    }
+
+    for (name, tris) in shapes {
+        for case in at_every_step(&name, &build(tris)) {
+            let t = texels(&case);
+            assert_eq!(case.m.part_count, 1);
+            let all: BTreeSet<u32> = owned(&t).collect();
+            let reached = flood(&t, *all.first().unwrap(), |_| true);
+            assert!(reached == all, "{}", case.name);
+            for &px in &all {
+                for &other in t.neighbours(px) {
+                    let far = distance(&case, &t, px, other);
+                    assert!(far <= 2.5, "{}: {far}", case.name);
+                }
             }
         }
     }

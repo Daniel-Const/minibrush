@@ -452,6 +452,20 @@ fn few_pieces() {
     assert_eq!(pieces(vec![]), 0);
 }
 
+/// The front and the back are each as good as a sheet of their own.
+#[test]
+fn a_sheet_with_a_back_is_in_few_pieces() {
+    for (name, tris) in double_sided() {
+        let alone = auto_unfold(&build(tris[..32].to_vec())).1.len();
+        for scale in [0.001, 1.0, 10_000.0] {
+            let pieces = auto_unfold(&build(scaled(tris.clone(), scale))).1.len();
+            assert!(pieces <= 2 * alone, "{name}: {pieces}, not {alone} each");
+            let lies_flat = name.starts_with("flat") || name.starts_with("rolled");
+            assert!(pieces <= 2 || !lies_flat, "{name}: {pieces}");
+        }
+    }
+}
+
 /// How much of the smallest rectangle around it an island fills.
 fn fill(island: &Island) -> f64 {
     let points: Vec<DVec2> = island.points.iter().map(|p| p.as_dvec2()).collect();
