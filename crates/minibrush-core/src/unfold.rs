@@ -1,9 +1,10 @@
 //! Cuts a model into flat pieces that don't overlap.
 //!
 //! Every triangle starts as a piece of its own, laid flat at its true size.
-//! Edges are then visited from the flattest to the sharpest, and the two
-//! pieces at each are moved together and joined if they fit. Pieces are only
-//! ever turned and moved, so sizes stay true and nothing is mirrored.
+//! Edges are then visited, flat ones first, then long and gentle ones before
+//! short and sharp ones. The two pieces at each are moved together and joined
+//! if they fit. Pieces are only ever turned and moved, so sizes stay true and
+//! nothing is mirrored.
 
 use std::mem;
 
@@ -22,7 +23,8 @@ const SAME_CORNER: f64 = 1e-9;
 /// How much of the smallest rectangle around it a piece must fill. A hair
 /// under half, because single triangles and an unfolded cube fill exactly half.
 const MIN_FILL: f64 = 0.5 - 1e-6;
-/// Folds up to this many degrees are joined however ragged the piece gets.
+/// Folds up to this many degrees count as flat. They are joined first, however
+/// ragged the piece gets.
 const FLAT: u32 = 1;
 
 /// Which edges the surface is cut along.
@@ -112,7 +114,7 @@ struct Hinge {
     /// starts, seen from the first.
     sides: [(u32, usize); 2],
     inside_face: bool,
-    /// Whole degrees, so that noise doesn't decide between equal folds.
+    /// In whole degrees.
     fold: u32,
 }
 
@@ -285,19 +287,17 @@ impl<'a> Unfolding<'a> {
     }
 }
 
-/// The edges that may be joined, best first.
+/// The edges that may be joined, best first: those inside faces, then flat
+/// ones, then the rest, long before short and gentle before sharp.
+///
+/// Going by the fold alone would join the narrow ends of a tank before its long
+/// sides, which then can't lie side by side.
 fn hinges(m: &Model, cut: &[bool]) -> Vec<Hinge> {
     let length = |v: [u32; 2]| {
         let [a, b] = v.map(|v| m.positions[v as usize].as_dvec3());
         a.distance(b)
     };
-    let longest = m
-        .edges
-        .iter()
-        .map(|e| length(e.v))
-        .filter(|l| l.is_finite());
-    let longest = longest.fold(0.0, f64::max);
-    let mut hinges: Vec<(Hinge, u32)> = m
+    let mut hinges: Vec<(Hinge, u64)> = m
         .edges
         .iter()
         .enumerate()
@@ -321,12 +321,25 @@ fn hinges(m: &Model, cut: &[bool]) -> Vec<Hinge> {
                 inside_face: edge.inside_face,
                 fold: edge.angle.to_degrees().round() as u32,
             };
-            // Rounded for the same reason as the fold.
-            Some((hinge, (length(edge.v) / longest * 10_000.0).round() as u32))
+            // From 2 when flat to 0 when folded right over, where only noise
+            // would be left without a limit.
+            let [s, t] = [s, t].map(|t| m.tris[t as usize].normal.as_dvec3());
+            let flatness = (1.0 + s.dot(t)).max(1e-3);
+            Some((hinge, rounded(length(edge.v) * flatness * flatness)))
         })
         .collect();
-    hinges.sort_by_key(|(h, length)| (!h.inside_face, h.fold, u32::MAX - length, h.edge));
+    hinges.sort_by_key(|(h, worth)| (!h.inside_face, h.fold > FLAT, u64::MAX - worth, h.edge));
     hinges.into_iter().map(|(h, _)| h).collect()
+}
+
+/// A whole number that grows with `x`, which is positive, and is the same for
+/// numbers within about a thousandth of each other. So noise doesn't decide
+/// between equals, and small parts are told apart as well as big ones.
+fn rounded(x: f64) -> u64 {
+    // The bits of a positive number are in order. This keeps the top ten of
+    // the fraction, rounded to the nearest.
+    const DROPPED: u32 = f64::MANTISSA_DIGITS - 1 - 10;
+    (x.to_bits() + (1 << (DROPPED - 1))) >> DROPPED
 }
 
 /// A triangle at its true size, counter-clockwise, with corner 0 at zero.

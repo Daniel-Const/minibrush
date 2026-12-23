@@ -47,6 +47,60 @@ fn broken_numbers() -> Vec<SourceTri> {
     ]
 }
 
+/// A closed six-sided tube along Y that gets narrower towards both ends.
+fn tank() -> Vec<SourceTri> {
+    let rings = [(-0.75, 0.3), (-0.5, 0.5), (0.5, 0.5), (0.75, 0.3)];
+    let point = |(y, r): (f32, f32), i: u32| {
+        let a = std::f32::consts::TAU * (i % 6) as f32 / 6.0;
+        vec3(r * a.cos(), y, -r * a.sin())
+    };
+    let mut tris = Vec::new();
+    for i in 0..6 {
+        for ends in rings.windows(2) {
+            let [low, high] = [ends[0], ends[1]];
+            let (a, b) = (point(low, i), point(low, i + 1));
+            tris.extend(quad(a, b, point(high, i + 1), point(high, i)));
+        }
+        let [bottom, top] = [rings[0], rings[3]];
+        tris.push(tri(
+            vec3(0.0, bottom.0, 0.0),
+            point(bottom, i + 1),
+            point(bottom, i),
+        ));
+        tris.push(tri(vec3(0.0, top.0, 0.0), point(top, i), point(top, i + 1)));
+    }
+    tris
+}
+
+/// Two triangles back to back.
+fn leaf() -> Vec<SourceTri> {
+    let (a, b, c) = (Vec3::ZERO, vec3(1.0, 0.2, 0.3), vec3(0.4, 1.0, 0.1));
+    vec![tri(a, b, c), tri(b, a, c)]
+}
+
+/// The first `count` triangles of a model, as if read from a file.
+fn sources(m: &Model, count: usize) -> Vec<SourceTri> {
+    let tris = m.tris[..count].iter().map(|t| SourceTri {
+        pos: t.v.map(|v| m.positions[v as usize]),
+        surface: t.surface,
+        weld_group: m.faces[t.face as usize].part + 1,
+    });
+    tris.collect()
+}
+
+/// A model above a flat square of `size`, whose two triangles come last.
+fn on_ground(m: &Model, size: f32) -> Model {
+    let mut tris = sources(m, m.tris.len());
+    let corner = |x: f32, z: f32| vec3(x * size, -2.0, z * size);
+    tris.extend(quad(
+        corner(-0.5, -0.5),
+        corner(-0.5, 0.5),
+        corner(0.5, 0.5),
+        corner(0.5, -0.5),
+    ));
+    build(tris)
+}
+
 /// A grid whose corners go up and down by `height`.
 fn hills(w: u32, h: u32, height: f32) -> Vec<SourceTri> {
     let mut tris = open_grid(w, h);
@@ -120,6 +174,9 @@ fn awkward_models() -> Vec<(String, Model)> {
         ("empty".into(), build(vec![])),
         ("broken numbers".into(), build(broken_numbers())),
         ("huge".into(), build(scaled(ball(6, 8), 1e30))),
+        ("tiny".into(), build(scaled(ball(6, 8), 1e-30))),
+        ("tank".into(), build(tank())),
+        ("leaf".into(), build(leaf())),
         ("saddle".into(), build(saddle())),
         ("twisted band".into(), build(twisted_band())),
         ("hills".into(), build(hills(12, 12, 0.3))),
@@ -413,6 +470,61 @@ fn seams_prefer_sharp_edges() {
     // The caps themselves are whole.
     for (e, cut) in m.edges.iter().zip(&seams.cut) {
         assert!(!cut || !e.tris.iter().all(|&t| is_cap(t)));
+    }
+}
+
+/// How many pairs of neighbouring long sides of [`tank`] are joined.
+fn joined_sides(m: &Model, seams: &Seams) -> usize {
+    let is_side = |&t: &u32| m.tris[t as usize].normal.y.abs() < 1e-3;
+    let edges = m.edges.iter().zip(&seams.cut);
+    let between = edges.filter(|(e, _)| e.angle > 0.1 && e.tris.iter().all(is_side));
+    between.filter(|(_, cut)| !**cut).count()
+}
+
+#[test]
+fn the_long_sides_of_a_tank_stay_side_by_side() {
+    for scale in [1e-30, 0.001, 1.0, 10_000.0, 1e30] {
+        let m = build(scaled(tank(), scale));
+        let (seams, islands) = auto_unfold(&m);
+        assert_eq!(islands.len(), 1, "at {scale}");
+        // The sixth pair is where the ring opens.
+        assert_eq!(joined_sides(&m, &seams), 5, "at {scale}");
+    }
+}
+
+#[test]
+fn snelly_has_few_pieces() {
+    let m = snelly();
+    let (_, islands) = auto_unfold(&m);
+    let part = |t: u32| m.faces[m.tris[t as usize].face as usize].part as usize;
+    let mut pieces = vec![0; m.part_count as usize];
+    for island in &islands {
+        pieces[part(island.tris[0])] += 1;
+    }
+    let mut tris = vec![0; m.part_count as usize];
+    for t in 0..m.tris.len() as u32 {
+        tris[part(t)] += 1;
+    }
+    // Parts have no names here, but only the tanks have 44 triangles, and only
+    // the flames 14.
+    for size in [44, 14] {
+        let parts = tris.iter().zip(&pieces).filter(|(n, _)| **n == size);
+        let pieces: Vec<i32> = parts.map(|(_, &pieces)| pieces).collect();
+        assert_eq!(pieces, [1, 1], "of {size} triangles");
+    }
+    assert!(islands.len() <= 25, "{} pieces", islands.len());
+}
+
+#[test]
+fn something_big_nearby_changes_nothing() {
+    for size in [10.0, 100.0, 400.0] {
+        let beside = on_ground(&snelly(), size);
+        // Corners weld further apart in a bigger model, so take them from there.
+        let alone = build(sources(&beside, beside.tris.len() - 2));
+        let (seams, _) = auto_unfold(&alone);
+        let (seams_beside, _) = auto_unfold(&beside);
+        let edges = seams.cut.len();
+        assert!(seams.cut == seams_beside.cut[..edges], "ground of {size}");
     }
 }
 
