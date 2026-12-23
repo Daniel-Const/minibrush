@@ -1,6 +1,6 @@
 # minibrush: first version design
 
-Status: draft, waiting for Daniel's approval.
+Status: approved by Daniel on 2026-12-23.
 
 Items marked **(call)** were decided by Claude, not by Daniel. Everything else was said or approved by Daniel, or was already in `notes/plan.md`.
 
