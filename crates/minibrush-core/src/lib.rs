@@ -3,6 +3,7 @@
 pub mod bvh;
 pub mod layout;
 pub mod model;
+mod pack;
 pub mod start;
 pub mod unfold;
 

@@ -470,15 +470,15 @@ pub(crate) fn area([a, b, c]: Triangle) -> f64 {
 
 /// The smallest of the three heights.
 pub(crate) fn height(t: Triangle) -> f64 {
-    2.0 * area(t) / longest(t)
+    2.0 * area(t) / longest_side(t)
 }
 
-fn longest([a, b, c]: Triangle) -> f64 {
+pub(crate) fn longest_side([a, b, c]: Triangle) -> f64 {
     a.distance(b).max(b.distance(c)).max(c.distance(a))
 }
 
 fn is_hairline(t: Triangle) -> bool {
-    height(t) < HAIRLINE * longest(t)
+    height(t) < HAIRLINE * longest_side(t)
 }
 
 /// The area that two counter-clockwise triangles have in common.
