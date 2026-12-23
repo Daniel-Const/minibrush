@@ -12,11 +12,12 @@ import sys
 import bpy
 from mathutils import Vector
 
-# The main shade of each ramp in the mockup.
+# The main shade of each ramp in the mockup, and its darkest ink for the pupils.
 COLOURS = {
     "Body": "#7cc451",
     "Shell": "#f28b3c",
     "Eye": "#ffffff",
+    "Pupil": "#1a1830",
     "Jetpack": "#9ba8bf",
     "Flame": "#ffc93c",
     "Strap": "#2f2b52",
@@ -240,7 +241,22 @@ def stalk():
 
 
 def eye():
-    return box(at(1.26, 1.84, EYE_SIDE), Vector((0.18, 0.18, 0.18)))
+    """A cube with the pupil cut into its front. The pupil is the last face."""
+    centre = at(1.26, 1.84, EYE_SIDE)
+    verts, faces = box(centre, Vector((0.18, 0.18, 0.18)))
+    front = next(f for f in faces if all(verts[i].y < centre.y for i in f))
+    faces.remove(front)
+    pupil = tuple(range(len(verts), len(verts) + 4))
+    for i in front:
+        corner = verts[i]
+        side = math.copysign(0.09, corner.x - centre.x)
+        up = math.copysign(0.1, corner.z - centre.z) - 0.02
+        verts.append(Vector((centre.x + side, corner.y, centre.z + up)))
+    # The white around it, as four quads that meet at the corners.
+    for k in range(4):
+        m = (k + 1) % 4
+        faces.append((front[k], front[m], pupil[m], pupil[k]))
+    return verts, [*faces, pupil]
 
 
 def tank_rings():
@@ -375,13 +391,19 @@ def make_rig():
     return rig
 
 
-def add_part(rig, name, material, shape, bone):
-    """`bone` is a bone's name, or gives one for a point."""
+def add_part(rig, name, material, shape, bone, last_face=None):
+    """`bone` is a bone's name, or gives one for a point.
+
+    `last_face` is a material for the shape's last face alone.
+    """
     verts, faces = shape
     mesh = bpy.data.meshes.new(name)
     mesh.from_pydata(verts, [], faces)
     mesh.shade_flat()
     mesh.materials.append(bpy.data.materials[material])
+    if last_face:
+        mesh.materials.append(bpy.data.materials[last_face])
+        mesh.polygons[len(faces) - 1].material_index = 1
     part = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(part)
     part.parent = rig
@@ -408,7 +430,7 @@ def make_parts(rig):
             place(*stalk()),
             lambda v, eye_bone=eye_bone: eye_bone if v.z > 1.5 else "Head",
         )
-        add_part(rig, f"Eyeball.{side}", "Eye", place(*eye()), eye_bone)
+        add_part(rig, f"Eyeball.{side}", "Eye", place(*eye()), eye_bone, "Pupil")
         add_part(rig, f"Tank.{side}", "Jetpack", place(*tank()), "Jetpack")
         add_part(rig, f"Flame.{side}", "Flame", place(*flame()), "Jetpack")
 
